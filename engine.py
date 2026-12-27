@@ -97,6 +97,9 @@ def classify(side, gh, base, role, remote_known):
         return "error", "读取异常"
     if not side.present:
         return ("error" if side.reason in ("目录不可用", "应有目录缺失") else "empty"), side.reason
+    if side.ver in ("缺少入口", "无效版号"):
+        # The inventory is readable. Keep the file list available for diagnosis.
+        return "error", side.ver
     if not remote_known:
         return "unknown", "无法核实"
     if gh.mode != "official":
@@ -108,14 +111,16 @@ def classify(side, gh, base, role, remote_known):
             + ("main 有变化" if gh.files != base else "main 无变化")
         )
     if side.files == gh.files:
-        return "ok", "文件一致" if not side.gitdiff else "与 main 一致"
+        return "ok", "与 main 一致"
     if side.ver == gh.ver and side.ver not in ("未独立标版", "未标版", "读取失败", "—"):
         return "samever", "同版有差异"
     if side.historical:
-        return "behind", "历史版本"
+        return "behind", "版本较旧" if role and older(side.ver, gh.ver) else "历史版本"
     if base is not None:
         if side.files == base:
-            return "behind", "待更新" if role else "main 领先"
+            if not role:
+                return "behind", "main 领先"
+            return "behind", "版本较旧" if older(side.ver, gh.ver) else "待更新"
         if gh.files == base:
             return ("altered", "本地有变动") if role else ("ahead", "本机有更新")
         if not role:
@@ -220,7 +225,7 @@ def scan(roots, m, pulls, cache=None, full=True, errors=("", ""), history=None):
             else:
                 try:
                     p = (repo.root / n).resolve(strict=True)
-                    s = scan_side(p, n, gh.files, heads[i].get(n), keys, cache, full)
+                    s = scan_side(p, n, gh.files, heads[i].get(n), keys, cache, full, runtime=bool(i))
                 except (OSError, RuntimeError) as e:
                     s = Side(errors=[str(e)])
                 if not s.errors and s.files != gh.files and gh.files and s.files != bases[i].get(n):
@@ -381,7 +386,7 @@ def events(res, last):
             if t.mode == "behind" and (not old or old[2:5] != current[2:5]):
                 push("behind", r.title + " 运行端待更新")
             if (
-                (t.mode in ("samever", "altered") or t.reason == "应有目录缺失")
+                t.mode in ("samever", "altered", "error")
                 and (not old or old[3] != current[3] or old[4] != t.mode)
             ) or (old and old[5] and not t.present):
                 push("unexpected", r.title + " 运行端文件变化，请核对")
@@ -401,12 +406,16 @@ def read_for_compare(src, k, repo=None):
             raise ValueError("文件路径已变化，请刷新。")
         b = p.read_bytes()
     else:
+        if src.mode == "head" and k not in src.size:
+            raise ValueError("本地 Git 缺少该文件对象，仅显示文件指纹。")
         b = (
             git(repo.root.parent, "cat-file", "blob", src.files[k], raw=True)
             if repo and repo.root and repo.head
             else None
         )
         if b is None:
+            if src.mode == "head":
+                raise ValueError("本地 Git 文件对象不可读，仅显示文件指纹和大小。")
             b = GitHub().blob(src.files[k])
     if gitsha(b) != src.files[k]:
         raise ValueError("文件在核对后发生变化，请刷新。")
@@ -414,10 +423,18 @@ def read_for_compare(src, k, repo=None):
 
 
 def diff_text(left, right, k, repo=None):
-    meta = "\n".join(
-        f"{title}    {s.size.get(k, 0):,} 字节    {s.files.get(k, '不存在')}"
-        for title, s in zip(("原文件", "目标文件"), (left, right))
-    )
+    if left.mode == "head" and k in left.files and repo and repo.root:
+        size = git(repo.root.parent, "cat-file", "-s", left.files[k])
+        if size and size.isdigit():
+            left.size[k] = int(size)
+
+    def metadata(title, s):
+        if k not in s.files:
+            return title + "    不存在"
+        size = f"{s.size[k]:,} 字节" if k in s.size else "大小未知"
+        return f"{title}    {size}    {s.files[k]}"
+
+    meta = "\n".join(metadata(title, s) for title, s in zip(("原文件", "目标文件"), (left, right)))
     if k.lower().endswith(
         (
             ".dwg",

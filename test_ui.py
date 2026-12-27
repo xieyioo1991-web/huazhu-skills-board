@@ -1,4 +1,13 @@
-from test_board import pair as pair, install, snapshot
+from test_board import (
+    pair as pair,
+    installation as installation,
+    install,
+    snapshot,
+    cmd,
+    commit,
+    PLAN,
+    ELECTRIC,
+)
 from PySide6.QtTest import QTest
 from PySide6.QtCore import QEventLoop, QTimer
 from PySide6.QtWidgets import QDialog
@@ -134,3 +143,80 @@ def test_update_concurrent(app, pair, monkeypatch):
     assert win.res and not win.res.error and win.res.rows[0].sides[0].mode == "ok"
     assert not win.busy and win.refreshbtn.isEnabled()
     win.close()
+
+
+def test_local_files_filters_and_details(app, installation, monkeypatch):
+    roots, main, _, _ = installation
+    monkeypatch.setattr("engine.GitHub.__init__", lambda self: None)
+    monkeypatch.setattr("engine.GitHub.blob", lambda self, h: b'{"version":"1.1.0"}')
+    win = Window(False)
+    visible(win)
+    cache = {}
+    for full in (True, False):
+        result = scan(roots, main, {}, cache, full)
+        win.update_data(result)
+        win.reset()
+        win.tab(2)
+        assert [r.key for r in win.grid.model().rows] == [ELECTRIC]
+        win.reset()
+        win.filters.setCurrentIndex(13)
+        assert win.grid.model().rowCount() == 0
+        win.filters.setCurrentIndex(11)
+        assert {r.key for r in win.grid.model().rows} == {PLAN, ELECTRIC}
+        for row in result.rows:
+            detail = Detail(row, result, win)
+            visible(detail)
+            if row.key == PLAN:
+                assert detail.files.count() == 0
+                assert "host/local-fonts/gbcbig.shx" in detail.evidence.toPlainText()
+            else:
+                assert (
+                    detail.files.count() == 1 and "runtime/version.json" in detail.files.item(0).text()
+                )
+                detail.pair.setCurrentIndex(3)
+                assert detail.files.count() == 0
+            detail.close()
+    win.close()
+
+
+def test_head_diff_uses_own_repo(app, pair, monkeypatch):
+    def offline(*args):
+        raise AssertionError("Local HEAD must never trigger a GitHub request")
+
+    monkeypatch.setattr("engine.GitHub.blob", offline)
+    main = snapshot(pair[0])
+    for p, old in zip(pair, ["dev", "run"]):
+        cmd(p, "init", "-b", "main")
+        install(p, body=old + "\n")
+        commit(p)
+        install(p)
+    result = scan(pair, main, {})
+    row = result.rows[0]
+    assert not row.attention and all(s.reason == "与 main 一致" for s in row.sides)
+    d = Detail(row, result)
+    visible(d)
+    assert d.files.count() == 0 and "与本地 HEAD 快照有差异" in d.evidence.toPlainText()
+    for idx, old in [(3, "dev"), (4, "run")]:
+        d.pair.setCurrentIndex(idx)
+        assert d.files.count() == 1
+        wait_for(lambda: "-" + old in d.preview.toPlainText())
+        assert "+red" in d.preview.toPlainText()
+    d.pair.setCurrentIndex(1)
+    assert d.files.count() == 0
+    d.close()
+
+
+def test_missing_entry_visible_in_detail(app, pair, monkeypatch):
+    m = snapshot(pair[0])
+    f = pair[1] / "skills/demo/SKILL.md"
+    original = f.read_bytes()
+    monkeypatch.setattr("engine.GitHub.__init__", lambda self: None)
+    monkeypatch.setattr("engine.GitHub.blob", lambda self, h: original)
+    f.unlink()
+    r = scan(pair, m, {})
+    d = Detail(r.rows[0], r)
+    visible(d)
+    assert d.files.count() == 1
+    assert d.files.item(0).text().split() == ["删除", "SKILL.md"]
+    wait_for(lambda: "-name: demo" in d.preview.toPlainText())
+    d.close()

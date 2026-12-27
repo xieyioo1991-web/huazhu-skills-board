@@ -1,4 +1,4 @@
-import hashlib, os, subprocess, shutil
+import hashlib, os, re, subprocess, shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from upstream import CREATE, project_id, safe_path
@@ -221,6 +221,12 @@ class Side:
     mode: str = ""
     historical: str = ""
     comparison: str = ""
+    headfiles: dict = None
+    retained: dict = field(default_factory=dict)
+
+    @property
+    def worktree_files(self):
+        return self.files | self.retained if self.retained else self.files
 
     @property
     def present(self):
@@ -251,8 +257,25 @@ def digest(p, cache, full):
     return cache[str(p)]
 
 
+PLAN_FONTS = {"gbcbig.shx", "hztxt.shx", "simplex.shx", "tssdeng.shx"}
+LOCAL_CONFIG = {
+    "concrete-frame-dwg": "共用库/jws/config/local.json",
+    "masonry-dwg": "04_梁标注避让/config/local.json",
+}
+OUTPUT_DIRS = {
+    "architectural-plan-automation": ("host/runs",),
+    "concrete-frame-dwg": ("施工图", "outputs"),
+    "electrical-dwg": ("output", "projects", "jobs", "runs", "migration/baseline_snapshots"),
+}
+
+
+def electrical_workspace(k, n):
+    return n == "electrical-dwg" and k.lower().startswith(("cad_pool/", "work/"))
+
+
 def skip(k, n):
-    parts = k.lower().split("/")
+    path = k.lower()
+    parts = path.split("/")
     if any(
         s
         in {
@@ -278,22 +301,38 @@ def skip(k, n):
         ".ds_store",
     ):
         return "exclude"
-    if k.lower() in ("host/machine.json", "runtime.local.json") or parts[-1].endswith(".local.json"):
+    if any(path == d or path.startswith(d + "/") for d in OUTPUT_DIRS.get(n, ())):
+        return "exclude"
+    if n in {"electrical-dwg", "water-legend", "architectural-stair-details"} and path.endswith(
+        (".bak", ".dwl", ".dwl2")
+    ):
+        return "exclude"
+    if n == "water-legend" and parts[-1] == "acad.err":
+        return "exclude"
+    if path in ("host/machine.json", "runtime.local.json", ".env", LOCAL_CONFIG.get(n)):
         return "keep"
-    if n == "electrical-dwg" and parts[0] in ("cad_pool", "work"):
+    if parts[-1].endswith(".local.json"):
         return "keep"
-    if n == "architectural-plan-automation" and (
-        k.lower().startswith("host/fonts/") or k.lower().startswith("host/local/")
+    if electrical_workspace(path, n):
+        return "keep"
+    if n == "electrical-dwg" and re.fullmatch(
+        r"runtime/cache/bin/native_[a-z0-9_-]+\.(dll|sha256)", path
     ):
         return "keep"
+    if n == "architectural-plan-automation":
+        if path.startswith(("host/fonts/", "host/local/")):
+            return "keep"
+        if parts[:-1] == ["host", "local-fonts"] and parts[-1] in PLAN_FONTS:
+            return "keep"
     return ""
 
 
-def scan_side(root, n, official, head, names, cache, full):
-    side = Side(root)
+def scan_side(root, n, official, head, names, cache, full, runtime=False):
+    side = Side(root, headfiles=head)
+    tracked = official.keys() | (head or {}).keys()
     prefixes = {
         prefix
-        for k in official
+        for k in tracked
         for prefix in ["/".join(k.split("/")[:i]) for i in range(1, len(k.split("/")))]
     }
 
@@ -304,11 +343,10 @@ def scan_side(root, n, official, head, names, cache, full):
                     k = pre + ent.name
                     if n + "/" + k in names:
                         continue
-                    if k not in official and k not in prefixes:
-                        ign = skip(k, n)
-                        if ign == "exclude":
-                            side.excluded.append(k)
-                            continue
+                    ign = "" if k in tracked or k in prefixes else skip(k, n)
+                    if ign == "exclude":
+                        side.excluded.append(k)
+                        continue
                     f = Path(ent.path)
                     if ent.is_symlink() or f.is_junction():
                         side.errors.append(k + " · 内部链接未展开")
@@ -316,12 +354,24 @@ def scan_side(root, n, official, head, names, cache, full):
                     if ent.is_dir(follow_symlinks=False):
                         walk(f, k + "/")
                         continue
-                    if k not in official and skip(k, n) == "keep":
+                    if ign == "keep":
                         side.kept.append(k)
                         continue
                     try:
                         key, h = digest(f, cache, full)
-                        side.files[k] = h
+                        # An older installation can retain its previous electrical workspace.
+                        # Prove each file still matches HEAD before setting it aside for main.
+                        if (
+                            runtime
+                            and electrical_workspace(k, n)
+                            and k not in official
+                            and head
+                            and head.get(k) == h
+                        ):
+                            side.retained[k] = h
+                            side.kept.append(k)
+                        else:
+                            side.files[k] = h
                         side.size[k] = key[0]
                         if key[-1]:
                             side.ids.add(key[-2:])
@@ -344,10 +394,9 @@ def scan_side(root, n, official, head, names, cache, full):
     except OSError as e:
         side.errors.append(str(e))
         side.ver = "读取失败"
-    if side.ver in ("缺少入口", "无效版号"):
-        side.errors.append(side.ver + " · " + side.source)
-    if head is not None:
-        side.gitdiff = sum(side.files.get(k) != head.get(k) for k in head.keys() | side.files.keys())
+    if head is not None and not side.errors:
+        disk = side.worktree_files
+        side.gitdiff = sum(disk.get(k) != head.get(k) for k in head.keys() | disk.keys())
     return side
 
 
@@ -364,8 +413,9 @@ def discover_skills(repo, known):
                 result.add(p.name)
                 if (p / "extensions").is_dir():
                     for e in (p / "extensions").iterdir():
-                        if (e / "SKILL.md").is_file():
-                            result.add(p.name + "/extensions/" + e.name)
+                        key = p.name + "/extensions/" + e.name
+                        if (e / "SKILL.md").is_file() or (key in known and e.is_dir()):
+                            result.add(key)
         except OSError:
             if p.name in known:
                 result.add(p.name)

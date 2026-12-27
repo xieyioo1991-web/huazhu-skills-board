@@ -132,7 +132,7 @@ class GitHub:
             headers={
                 "Authorization": "Bearer " + self.token,
                 "Accept": "application/vnd.github+json",
-                "User-Agent": "HuazhuSkillsBoard/1.0.1",
+                "User-Agent": "HuazhuSkillsBoard/1.0.2",
             },
         )
         for i in range(2):

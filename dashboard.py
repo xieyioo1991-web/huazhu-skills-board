@@ -48,7 +48,7 @@ from upstream import project_url, project, save, load, HOME
 from dialogs import Settings, Detail, async_do, openurl, when, pulls_dialog, pr_title
 
 APP = "华筑 Skills 版本看板"
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 
 
 class Source(QWidget):
@@ -271,10 +271,6 @@ class Delegate(QStyledItemDelegate):
                         color = AMBER
                     icon("check", color).paint(p, 16, 33, 14, 14)
                     txt = "与缓存相同" if idx.model().cached else s.reason
-                    if s.gitdiff:
-                        txt += " · HEAD 不同"
-                    elif s.kept:
-                        txt += " · 保留 " + str(len(s.kept))
                     draw(p, 33, 29, w - 36, 21, txt, color, 12)
                 else:
                     chip(

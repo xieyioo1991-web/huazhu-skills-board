@@ -204,7 +204,7 @@ def test_older_head_and_history(pair):
     assert r.rows[0].sides[1].gitdiff == 2
     install(run, "1.1.0", "later")
     t = audit().rows[0].sides[1]
-    assert t.mode == "behind" and t.historical == second
+    assert t.mode == "behind" and t.reason == "版本较旧" and t.historical == second
 
 
 def test_diverged_commits(pair):
@@ -388,3 +388,218 @@ def test_offline_change_recheck(pair):
     res = scan(pair, m, {})
     s, msg = events(res, s)
     assert [k for k, t in msg] == ["unexpected"]
+
+
+PLAN = "architectural-plan-automation"
+ELECTRIC = "electrical-dwg"
+FONT = "host/local-fonts/gbcbig.shx"
+NATIVE = "runtime/cache/bin/native_ab1234567890"
+
+
+def put_file(root, key, data=b"fixture"):
+    p = root / key
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(data)
+    return p
+
+
+@pytest.fixture
+def installation(tmp_path):
+    dev, run = tmp_path / "dev", tmp_path / "run"
+    e = install(dev, key=ELECTRIC, extra={"runtime/version.json": b'{"version":"1.0.0"}'})
+    for n in range(7):
+        put_file(e, f"runtime/cache/templates/{n}.dwg")
+    cmd(dev, "init", "-b", "main")
+    previous = commit(dev)
+    put_file(e, "runtime/version.json", b'{"version":"1.1.0"}')
+    latest = commit(dev)
+    m = snapshot(dev, latest)
+    cmd(dev, "checkout", "--detach", previous)
+    a = install(run, key=PLAN)
+    fonts = ["gbcbig.shx", "hztxt.shx", "simplex.shx", "tssdeng.shx"]
+    for font in fonts:
+        put_file(a, "assets/fonts/" + font)
+    official = snapshot(run)
+    for k in ("files", "versions"):
+        m[k].update(official[k])
+    put_file(a, "host/machine.json", b"{}")
+    for font in fonts:
+        put_file(a, "host/local-fonts/" + font)
+    for ext in (".dll", ".sha256"):
+        put_file(e, NATIVE + ext)
+    return [dev, run], m, a, e
+
+
+def test_installed_files_and_real_edits(installation):
+    roots, m, a, e = installation
+    cache = {}
+
+    def check(edited):
+        for full in (False, True):
+            result = scan(roots, m, {}, cache, full)
+            rows = {r.key: r for r in result.rows}
+            plan, elec = rows[PLAN].sides[1], rows[ELECTRIC].sides[0]
+            assert plan.reason == ("同版有差异" if edited else "与 main 一致")
+            assert elec.reason == ("双方有变化" if edited else "main 领先")
+            assert rows[PLAN].attention == bool(edited) and rows[ELECTRIC].attention
+            assert len(plan.kept) == 5 and len(elec.kept) == 2
+            assert elec.gitdiff == len(edited)
+            assert changes(rows[PLAN].remote.files, plan.files) == edited
+            assert changes(rows[ELECTRIC].remote.files, elec.files) == edited | {
+                "runtime/version.json": "修改"
+            }
+            assert bool(events(result, {})[1]) == bool(edited)
+
+    check({})
+    for p in [a / "SKILL.md", e / "SKILL.md"]:
+        p.write_bytes(p.read_bytes() + b"actual edit\n")
+    check({"SKILL.md": "修改"})
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_official_resources(installation, deleted):
+    roots, m, a, e = installation
+    files = [
+        *sorted((a / "assets/fonts").glob("*.shx")),
+        *sorted((e / "runtime/cache/templates").glob("*.dwg")),
+    ]
+    assert len(files) == 11
+    for p in files:
+        if deleted:
+            p.unlink()
+        else:
+            p.write_bytes(b"changed")
+    rows = {r.key: r for r in scan(roots, m, {}).rows}
+    for key, root, role in [(PLAN, a, 1), (ELECTRIC, e, 0)]:
+        row = rows[key]
+        diff = changes(row.remote.files, row.sides[role].files)
+        for p in files:
+            if p.is_relative_to(root):
+                assert diff[p.relative_to(root).as_posix()] == ("删除" if deleted else "修改")
+        assert row.sides[role].mode == ("samever" if role else "both")
+
+
+@pytest.mark.parametrize(
+    "key,path", [(PLAN, FONT), (ELECTRIC, NATIVE + ".dll"), ("demo", ".cache/sub/x.log")]
+)
+def test_tracked_in_either_snapshot(tmp_path, key, path):
+    dev, run = tmp_path / "dev", tmp_path / "run"
+    extra = {"runtime/version.json": b'{"version":"1.0.0"}'} if key == ELECTRIC else {}
+    d, t = [install(p, key=key, extra=extra) for p in (dev, run)]
+    cmd(dev, "init", "-b", "main")
+    tracked = put_file(d, path)
+    first = commit(dev)
+    tracked.unlink()
+    latest = commit(dev)
+    removed = snapshot(dev, latest)
+    cmd(dev, "checkout", "--detach", first)
+    original = snapshot(dev, first)
+    for data, expected in [(b"fixture", 0), (b"edited", 1), (None, 1)]:
+        for p in (d, t):
+            if data is None:
+                (p / path).unlink()
+            else:
+                put_file(p, path, data)
+        local = scan([dev, run], removed, {}).rows[0].sides[0]
+        assert local.gitdiff == expected and path not in local.kept
+        assert (path in local.files) == (data is not None)
+        official = scan([dev, run], original, {}).rows[0].sides[1]
+        assert (official.mode == "samever") == bool(expected)
+
+
+def test_nearby_paths_still_compared(installation):
+    roots, m, a, e = installation
+    for path in ["host/local-fonts/custom.shx", "host/local-fonts/sub/gbcbig.shx", NATIVE + ".dll"]:
+        put_file(a, path)
+    for path in [
+        FONT,
+        NATIVE + ".txt",
+        "runtime/cache/bin/plugin.dll",
+        "runtime/cache/bin/sub/native_a.sha256",
+    ]:
+        put_file(e, path)
+    rows = {r.key: r for r in scan(roots, m, {}).rows}
+    assert len(changes(rows[PLAN].remote.files, rows[PLAN].sides[1].files)) == 3
+    assert rows[ELECTRIC].sides[0].gitdiff == 4
+
+
+def test_nested_entry_removed(pair):
+    key = "demo/extensions/sub"
+    for p in pair:
+        install(p, key=key)
+    main = snapshot(pair[0])
+    (pair[1] / "skills" / key / "SKILL.md").unlink()
+    result = scan(pair, main, {})
+    rows = {r.key: r for r in result.rows}
+    nested = rows[key]
+    assert nested.attention and nested.sides[1].mode == "error"
+    assert changes(nested.remote.files, nested.sides[1].files) == {"SKILL.md": "删除"}
+    assert not rows["demo"].attention
+    assert [k for k, msg in events(result, {})[1]] == ["unexpected"]
+
+
+def test_electrical_retained_from_old_head(tmp_path):
+    dev, run = tmp_path / "dev", tmp_path / "run"
+    for p in (dev, run):
+        root = install(p, key=ELECTRIC, extra={"runtime/version.json": b'{"version":"2.0.0"}'})
+    m = snapshot(dev)
+    old = put_file(root, "cad_pool/old.py")
+    cmd(run, "init", "-b", "main")
+    commit(run)
+    for data, gitdiff, mode in [(b"fixture", 0, "ok"), (b"edit", 1, "samever"), (None, 1, "ok")]:
+        if data is None:
+            old.unlink()
+        else:
+            old.write_bytes(data)
+        s = scan([dev, run], m, {}).rows[0].sides[1]
+        assert s.mode == mode and s.gitdiff == gitdiff
+        assert len(changes(s.headfiles, s.worktree_files)) == gitdiff
+        assert ("cad_pool/old.py" in s.kept) == (gitdiff == 0)
+
+
+@pytest.mark.parametrize(
+    "name,path",
+    [
+        ("concrete-frame-dwg", "共用库/jws/config/local.json"),
+        ("masonry-dwg", "04_梁标注避让/config/local.json"),
+        ("concrete-frame-dwg", "outputs/example.dwg"),
+        ("concrete-frame-dwg", "施工图/a.dwg"),
+        ("architectural-stair-details", "drawing.dwl2"),
+        ("water-legend", "acad.err"),
+        ("water-legend", "a.bak"),
+        (PLAN, "host/runs/session/preview.dwg"),
+        (ELECTRIC, "jobs/example/status.json"),
+        (ELECTRIC, "migration/baseline_snapshots/file"),
+    ],
+)
+def test_package_specific_local_paths(pair, name, path):
+    extra = {"VERSION": b"1.0.0", "runtime/version.json": b'{"version":"1.0.0"}'}
+    for p in pair:
+        root = install(p, key=name, extra=extra)
+    m = snapshot(pair[0])
+    put_file(root, path)
+    put_file(pair[1] / "skills/demo", path)
+    rows = {r.key: r for r in scan(pair, m, {}).rows}
+    assert not rows[name].attention and rows["demo"].attention
+    put_file(pair[0] / "skills" / name, path, b"official")
+    rows = {r.key: r for r in scan(pair, snapshot(pair[0]), {}).rows}
+    assert changes(rows[name].remote.files, rows[name].sides[1].files) == {path: "修改"}
+
+
+def test_head_comparison_is_local_only(tmp_path, monkeypatch):
+    from local import Side, Repo
+
+    calls = []
+    monkeypatch.setattr("engine.GitHub", lambda: pytest.fail("No remote fallback for local objects"))
+
+    def local_git(*args, **kw):
+        calls.append(args)
+        return None
+
+    monkeypatch.setattr("engine.git", local_git)
+    left = Side(files={"text": "0" * 40}, mode="head")
+    repo = Repo(root=tmp_path, head="1" * 40)
+    assert "缺少" in diff_text(left, Side(), "text", repo)
+    assert len(calls) == 1
+    monkeypatch.setattr("engine.git", lambda *a, **kw: "2000001")
+    assert "超过 2 MB" in diff_text(left, Side(), "text", repo)

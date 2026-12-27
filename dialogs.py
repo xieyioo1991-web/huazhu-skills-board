@@ -36,7 +36,7 @@ from style import (
     layout,
     put,
 )
-from local import resolve
+from local import Side, resolve
 from upstream import project_url, project, identify
 from engine import NOTICES, changes, diff_text
 import shiboken6
@@ -394,6 +394,11 @@ class Detail(QDialog):
         ls = layout(w, True)
         self.pair = QComboBox()
         self.pair.addItems(["GitHub main → 开发端", "GitHub main → 运行端", "开发端 → 运行端"])
+        self.pairs = [(0, 1), (0, 2), (1, 2)]
+        for idx, name in enumerate(("开发端", "运行端"), 1):
+            if self.src[idx].gitdiff is not None:
+                self.pairs.append((None, idx))
+                self.pair.addItem(f"{name} HEAD → {name}文件")
         self.pair.setCurrentIndex(
             2 if not res.main else 1 if t.present and (not d.present or t.mode != "ok") else 0
         )
@@ -428,8 +433,18 @@ class Detail(QDialog):
                 repo.summary(),
                 "实际技能路径    " + str(s.path or "—"),
                 "版本来源    " + (s.source or "—"),
-                "相对本地 HEAD 的文件差异    " + (str(s.gitdiff) if s.gitdiff is not None else "未核实"),
             ]
+            if s.gitdiff:
+                name = "运行端" if i else "开发端"
+                lines += [
+                    f"与本地 HEAD 快照有差异，共 {s.gitdiff} 个文件。"
+                    f"在「文件差异」中选择「{name} HEAD → {name}文件」可查看明细。",
+                ]
+                if s.mode == "ok":
+                    reference = "上次核实的 main 缓存" if res.error else " main "
+                    lines += [f"磁盘上的正式文件与{reference}一致。HEAD 指本地 Git 当前检出的提交。"]
+            else:
+                lines += ["与本地 HEAD 快照一致" if s.gitdiff == 0 else "本地 HEAD 快照未核实"]
             if s.historical:
                 lines += ["内容与历史提交一致    " + s.historical]
             if s.comparison:
@@ -471,10 +486,17 @@ class Detail(QDialog):
     def rebuild(self, *unused):
         self.serial += 1
         self.files.clear()
-        a, b = [(0, 1), (0, 2), (1, 2)][self.pair.currentIndex()]
-        self.left, self.right = self.src[a], self.src[b]
+        a, b = self.pairs[self.pair.currentIndex()]
+        self.repo = self.res.repos[b - 1]
+        self.right = self.src[b]
+        if a is None:
+            self.left = Side(mode="head", files=self.right.headfiles)
+            self.right = copy.copy(self.right)
+            self.right.files = self.right.worktree_files
+        else:
+            self.left = self.src[a]
         if (
-            (not a and not self.res.main)
+            (a == 0 and not self.res.main)
             or self.left.errors
             or self.right.errors
             or any(idx and self.res.repos[idx - 1].err for idx in (a, b))
@@ -528,7 +550,7 @@ class Detail(QDialog):
         id = self.serial
         a, b = self.left, self.right
         k = item.data(Qt.UserRole)
-        repo = self.res.repos[1 if self.pair.currentIndex() == 1 else 0]
+        repo = self.repo
         self.preview.setPlainText("正在读取文件…")
 
         def done(value, err):
