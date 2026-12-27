@@ -1,7 +1,7 @@
 import hashlib, os, re, subprocess, shutil
 from dataclasses import dataclass, field
 from pathlib import Path
-from upstream import CREATE, project_id, safe_path
+from upstream import CREATE, gitsha, project_id, safe_path
 from versions import version, manifests
 
 UNMANAGED = {
@@ -223,6 +223,7 @@ class Side:
     comparison: str = ""
     headfiles: dict = None
     retained: dict = field(default_factory=dict)
+    retained_sources: dict = field(default_factory=dict)
 
     @property
     def worktree_files(self):
@@ -271,6 +272,77 @@ OUTPUT_DIRS = {
 
 def electrical_workspace(k, n):
     return n == "electrical-dwg" and k.lower().startswith(("cad_pool/", "work/"))
+
+
+def workspace_history(root, sha, cache, full):
+    """Index only versions present on main itself, never arbitrary local branches."""
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        return {}
+    key = ("electrical-workspace", root)
+    cached = cache.get(key)
+    if not full and cached and cached[0] == sha:
+        return cached[1]
+    cache.pop(key, None)
+    prefix = "skills/electrical-dwg/"
+    raw = git(
+        root, "--no-replace-objects", "log", "--first-parent", "--diff-merges=first-parent",
+        "--no-renames", "--no-abbrev", "--raw", "-z", "--format=%H", "-128", sha,
+        "--", prefix + "cad_pool/", prefix + "work/", raw=True,
+    )
+    if raw is None:
+        return {}
+    versions = {}
+    entries = iter(raw.split(b"\0"))
+    commit = ""
+    for item in entries:
+        item = item.lstrip(b"\n")
+        if not item:
+            continue
+        if re.fullmatch(b"[0-9a-f]{40}", item):
+            commit = item.decode("ascii")
+            continue
+        # --no-renames gives exactly one NUL-delimited path per raw change.
+        fields = item.split()
+        if not commit or not item.startswith(b":") or len(fields) != 5:
+            return {}
+        path = next(entries, b"").decode("utf8", "surrogateescape")
+        if not path or not re.fullmatch(b"[0-9a-f]{40}", fields[3]):
+            return {}
+        if fields[1] in (b"100644", b"100755") and path.startswith(prefix):
+            versions.setdefault((path[len(prefix):], fields[3].decode("ascii")), commit)
+    cache[key] = sha, versions
+    return versions
+
+
+def retain_workspace_history(side, official, repo, sha, cache, full):
+    # Keep the raw blob for HEAD comparisons. Only the main inventory changes.
+    candidates = {
+        k
+        for k in side.files.keys() & (side.headfiles or {}).keys()
+        if k not in official and electrical_workspace(k, "electrical-dwg")
+    }
+    if not candidates:
+        return
+    versions = workspace_history(repo.root.parent, sha, cache, full)
+    if not versions:
+        return
+    for k in sorted(candidates):
+        h = side.files[k]
+        match = versions.get((k, h))
+        note = ""
+        if not match and k.lower().endswith(".ps1") and side.size[k] <= 2_000_000:
+            with (side.path / k).open("rb") as f:
+                data = f.read(2_000_001)
+            if gitsha(data) != h:
+                raise OSError(k + " · 扫描期间发生变化")
+            if b"\0" not in data and b"\r\n" in data:
+                lf = gitsha(data.replace(b"\r\n", b"\n"))
+                match = versions.get((k, lf))
+                note = "，仅换行不同"
+        if match:
+            side.retained[k] = side.files.pop(k)
+            side.kept.append(k)
+            side.retained_sources[k] = "main 历史 " + match[:12] + note
 
 
 def skip(k, n):

@@ -2,7 +2,9 @@ import re, time, json, hashlib, concurrent.futures as cf, difflib
 from dataclasses import dataclass, field
 from upstream import GitHub, Unavailable, load, save, gitsha, identify, project_id
 from versions import label
-from local import Side, discover, repo_scan, partition, scan_side, missing, git, resolve
+from local import (
+    Side, discover, repo_scan, partition, scan_side, missing, git, resolve, retain_workspace_history,
+)
 
 NOTICES = {
     "devcode": ("开发端文件变化", False),
@@ -226,6 +228,8 @@ def scan(roots, m, pulls, cache=None, full=True, errors=("", ""), history=None):
                 try:
                     p = (repo.root / n).resolve(strict=True)
                     s = scan_side(p, n, gh.files, heads[i].get(n), keys, cache, full, runtime=bool(i))
+                    if i == 1 and n == "electrical-dwg" and gh.mode == "official" and not s.errors:
+                        retain_workspace_history(s, gh.files, repo, m.get("sha") or "", history, full)
                 except (OSError, RuntimeError) as e:
                     s = Side(errors=[str(e)])
                 if not s.errors and s.files != gh.files and gh.files and s.files != bases[i].get(n):
