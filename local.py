@@ -44,7 +44,7 @@ def resolve(raw, role):
     return dest.resolve(strict=True)
 
 
-def git(root, *args, raw=False):
+def git(root, *args, raw=False, data=None):
     env = dict(
         os.environ,
         GIT_OPTIONAL_LOCKS="0",
@@ -75,11 +75,30 @@ def git(root, *args, raw=False):
             creationflags=CREATE,
             env=env,
             stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
+            **({"stdin": subprocess.DEVNULL} if data is None else {"input": data}),
         )
         return b if raw else b.decode("utf8", "replace").strip()
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+def history_anchor(root, main):
+    """Newest locally readable commit on the verified first-parent chain of this snapshot."""
+    tip = main.get("sha", "")
+    chain = main.get("lineage") or [tip]
+    if not isinstance(chain, list) or chain[0] != tip:
+        chain = [tip]
+    if not all(isinstance(s, str) and re.fullmatch("[0-9a-f]{40}", s) for s in chain):
+        return ""
+    # Never use a local branch, a replace ref, or a cached origin/main as proof.
+    data = ("\n".join(chain) + "\n").encode("ascii")
+    raw = git(root, "--no-replace-objects", "cat-file", "--batch-check=%(objectname) %(objecttype)",
+              data=data)
+    if raw:
+        for expected, line in zip(chain, raw.splitlines()):
+            if line == expected + " commit":
+                return expected
+    return ""
 
 
 def tree(root, ref):
@@ -127,6 +146,8 @@ class Repo:
     staged: int = 0
     unstaged: int = 0
     untracked: int = 0
+    anchor: str = ""
+    incomplete: bool = False
 
     def gitinfo(self, sha, bases=None):
         root = self.root.parent
@@ -224,10 +245,12 @@ class Side:
     headfiles: dict = None
     retained: dict = field(default_factory=dict)
     retained_sources: dict = field(default_factory=dict)
+    pending: dict = field(default_factory=dict)
+    pending_reason: str = ""
 
     @property
     def worktree_files(self):
-        return self.files | self.retained if self.retained else self.files
+        return self.files | self.retained | self.pending
 
     @property
     def present(self):
@@ -270,27 +293,32 @@ OUTPUT_DIRS = {
 }
 
 
-def electrical_workspace(k, n):
-    return n == "electrical-dwg" and k.lower().startswith(("cad_pool/", "work/"))
+# Only these deployment locations may carry retired release files. Paths in
+# today's official inventory always take precedence, even in generated folders.
+RETIRED_PATHS = {"electrical-dwg": ("cad_pool/", "work/")}
 
 
-def workspace_history(root, sha, cache, full):
-    """Index only versions present on main itself, never arbitrary local branches."""
+def retired_path(k, n):
+    return k.lower().startswith(RETIRED_PATHS.get(n, ()))
+
+
+def workspace_history(root, sha, cache, full, skill):
+    """Return positive evidence separately from whether a negative is conclusive."""
     if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
-        return {}
-    key = ("electrical-workspace", root)
+        return {}, False
+    key = ("retired-history", root, skill)
     cached = cache.get(key)
     if not full and cached and cached[0] == sha:
         return cached[1]
     cache.pop(key, None)
-    prefix = "skills/electrical-dwg/"
+    prefix = "skills/" + skill + "/"
     raw = git(
         root, "--no-replace-objects", "log", "--first-parent", "--diff-merges=first-parent",
-        "--no-renames", "--no-abbrev", "--raw", "-z", "--format=%H", "-128", sha,
-        "--", prefix + "cad_pool/", prefix + "work/", raw=True,
+        "--no-renames", "--no-abbrev", "--raw", "-z", "--format=%H", "--root", sha,
+        "--", *(prefix + path for path in RETIRED_PATHS[skill]), raw=True,
     )
     if raw is None:
-        return {}
+        return {}, False
     versions = {}
     entries = iter(raw.split(b"\0"))
     commit = ""
@@ -304,28 +332,28 @@ def workspace_history(root, sha, cache, full):
         # --no-renames gives exactly one NUL-delimited path per raw change.
         fields = item.split()
         if not commit or not item.startswith(b":") or len(fields) != 5:
-            return {}
+            return {}, False
         path = next(entries, b"").decode("utf8", "surrogateescape")
         if not path or not re.fullmatch(b"[0-9a-f]{40}", fields[3]):
-            return {}
+            return {}, False
         if fields[1] in (b"100644", b"100755") and path.startswith(prefix):
             versions.setdefault((path[len(prefix):], fields[3].decode("ascii")), commit)
-    cache[key] = sha, versions
-    return versions
+    complete = git(root, "rev-parse", "--is-shallow-repository") == "false"
+    if complete:
+        cache[key] = sha, (versions, complete)
+    return versions, complete
 
 
-def retain_workspace_history(side, official, repo, sha, cache, full):
+def retain_workspace_history(side, official, repo, sha, cache, full, skill):
     # Keep the raw blob for HEAD comparisons. Only the main inventory changes.
     candidates = {
         k
-        for k in side.files.keys() & (side.headfiles or {}).keys()
-        if k not in official and electrical_workspace(k, "electrical-dwg")
+        for k in side.files
+        if k not in official and retired_path(k, skill)
     }
     if not candidates:
         return
-    versions = workspace_history(repo.root.parent, sha, cache, full)
-    if not versions:
-        return
+    versions, complete = workspace_history(repo.root.parent, repo.anchor, cache, full, skill)
     for k in sorted(candidates):
         h = side.files[k]
         match = versions.get((k, h))
@@ -343,6 +371,9 @@ def retain_workspace_history(side, official, repo, sha, cache, full):
             side.retained[k] = side.files.pop(k)
             side.kept.append(k)
             side.retained_sources[k] = "main 历史 " + match[:12] + note
+        elif not complete or repo.anchor != sha:
+            side.pending[k] = side.files.pop(k)
+            side.pending_reason = "本机主线历史不足，暂时无法核实这些文件的来源。将自动重试。"
 
 
 def skip(k, n):
@@ -385,8 +416,14 @@ def skip(k, n):
         return "keep"
     if parts[-1].endswith(".local.json"):
         return "keep"
-    if electrical_workspace(path, n):
-        return "keep"
+    if n == "electrical-dwg":
+        if path.startswith(("cad_pool/jobs/", "cad_pool/workers/")):
+            return "exclude"
+        if path in {
+            "cad_pool/dispatcher.json", "cad_pool/state.json", "cad_pool/state-archive.jsonl",
+            "cad_pool/bin/hiddencad.exe", "cad_pool/bin/cadpoolbridge.dll",
+        }:
+            return "keep"
     if n == "electrical-dwg" and re.fullmatch(
         r"runtime/cache/bin/native_[a-z0-9_-]+\.(dll|sha256)", path
     ):
@@ -399,7 +436,7 @@ def skip(k, n):
     return ""
 
 
-def scan_side(root, n, official, head, names, cache, full, runtime=False):
+def scan_side(root, n, official, head, names, cache, full):
     side = Side(root, headfiles=head)
     tracked = official.keys() | (head or {}).keys()
     prefixes = {
@@ -431,19 +468,7 @@ def scan_side(root, n, official, head, names, cache, full, runtime=False):
                         continue
                     try:
                         key, h = digest(f, cache, full)
-                        # An older installation can retain its previous electrical workspace.
-                        # Prove each file still matches HEAD before setting it aside for main.
-                        if (
-                            runtime
-                            and electrical_workspace(k, n)
-                            and k not in official
-                            and head
-                            and head.get(k) == h
-                        ):
-                            side.retained[k] = h
-                            side.kept.append(k)
-                        else:
-                            side.files[k] = h
+                        side.files[k] = h
                         side.size[k] = key[0]
                         if key[-1]:
                             side.ids.add(key[-2:])
@@ -499,6 +524,9 @@ def repo_scan(root, role, main):
     try:
         repo.root = resolve(root, role)
         repo.gitinfo(main.get("sha"), main.get("relations"))
+        if (repo.root.parent / ".git").exists():
+            repo.incomplete = repo.headfiles is None
+            repo.anchor = history_anchor(repo.root.parent, main)
         known = set(main.get("versions", {})) | set(manifests(repo.headfiles or {}))
         return repo, discover_skills(repo, known)
     except (OSError, ValueError, RuntimeError) as e:

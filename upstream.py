@@ -132,7 +132,7 @@ class GitHub:
             headers={
                 "Authorization": "Bearer " + self.token,
                 "Accept": "application/vnd.github+json",
-                "User-Agent": "HuazhuSkillsBoard/1.0.2",
+                "User-Agent": "HuazhuSkillsBoard/1.0.3",
             },
         )
         for i in range(2):
@@ -251,6 +251,54 @@ class GitHub:
             checked=time.time(),
         )
         return snapshot
+
+    def with_lineage(self, snapshot, roots):
+        """Read immutable parent links from GitHub only when local history lags.
+
+        The commits endpoint also returns side branches. Follow parents[0]
+        from this exact main SHA, never trust result order or an arbitrary
+        local ref. No git objects or refs are downloaded into either repo.
+        """
+        from local import history_anchor, resolve
+
+        tip = snapshot["sha"]
+        lineage = snapshot.get("lineage") or [tip]
+        if not isinstance(lineage, list) or lineage[0] != tip or not all(
+            isinstance(s, str) and re.fullmatch("[0-9a-f]{40}", s) for s in lineage
+        ):
+            lineage = [tip]
+        chain = list(lineage)
+        repos = []
+        for role, raw in enumerate(roots):
+            try:
+                root = resolve(raw, role).parent
+                if (root / ".git").exists() and not history_anchor(root, snapshot):
+                    repos.append(root)
+            except (ValueError, RuntimeError, OSError):
+                continue
+        if not repos:
+            return snapshot
+        # Bound the cost of a cold refresh. A partial chain can be extended on
+        # the next refresh without treating missing evidence as a mismatch.
+        for _ in range(3):
+            if len(chain) >= 1000:
+                break
+            try:
+                rows = self.api(f"commits?sha={chain[-1]}&per_page=100")
+                parents = {c["sha"]: c["parents"][0]["sha"] for c in rows if c["parents"]}
+            except (Unavailable, KeyError, TypeError, IndexError, ValueError):
+                break
+            start = len(chain)
+            while chain[-1] in parents:
+                parent = parents[chain[-1]]
+                if not isinstance(parent, str) or not re.fullmatch("[0-9a-f]{40}", parent) or parent in chain:
+                    break
+                chain.append(parent)
+            if len(chain) == start or all(
+                history_anchor(root, {"sha": tip, "lineage": chain}) for root in repos
+            ):
+                break
+        return dict(snapshot, lineage=chain)
 
     def checks(self, sha):
         try:

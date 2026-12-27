@@ -257,6 +257,60 @@ def test_retired_workspace_details(app, retired_workspace):
     win.close()
 
 
+def test_stale_origin_is_evidence_not_an_alert(app, pair):
+    from dashboard import TEAL
+    result = scan(pair, snapshot(pair[0]), {})
+    for repo in result.repos:
+        repo.origin = "b" * 40
+    win = Window(False)
+    visible(win)
+    win.update_data(result)
+    assert not win.warning.isVisible() and win.minibar.color == TEAL
+    for i in (0, 2):
+        assert win.sources[i].note == "已装文件一致"
+        assert "origin/main" in win.sources[i].toolTip()
+    win.close()
+
+
+def test_pending_vs_real_difference_in_every_view(app, retired_workspace):
+    from dashboard import AMBER, RED, TEAL
+
+    roots, main, root, published, _ = retired_workspace
+    pending = main | {"sha": "f" * 40}
+    result = scan(roots, pending, {})
+    win = Window(False)
+    visible(win)
+    win.update_data(result)
+    win.filters.setCurrentText("待核实")
+    assert win.grid.model().rowCount() == 1
+    assert win.sources[2].note == "1 项待核实"
+    assert win.minibar.color == AMBER and win.minibar.lines[1][1:] == ("1", AMBER)
+    assert "来源待核实" in win.warning.text()
+    model = win.grid.model()
+    assert "历史不足" in model.data(model.index(0, 3), Qt.ToolTipRole)
+    win.filters.setCurrentIndex(3)
+    assert model.rowCount() == 0
+    d = Detail(result.rows[0], result, win)
+    visible(d)
+    d.pair.setCurrentIndex(d.pairs.index((0, 2)))
+    assert "待核实 4" in d.stats.text() and d.files.count() == 0
+    assert "来源待核实" in d.preview.toPlainText() and "完全一致" not in d.preview.toPlainText()
+    assert all(k in d.evidence.toPlainText() for k in published)
+    d.pair.setCurrentIndex(d.pairs.index((None, 2)))
+    assert d.files.count() == len(published) and "待核实" not in d.stats.text()
+    d.close()
+    win.update_data(scan(roots, main, {}))
+    assert win.minibar.color == TEAL and win.sources[2].note == "已装文件一致"
+    (root / "app.py").write_bytes(b"actual change")
+    win.update_data(scan(roots, pending, {}))
+    assert win.minibar.color == RED and win.sources[2].note == "1 项异常"
+    assert model.rowCount() == 1
+    win.update_data(scan(roots, pending, {}, errors=("offline", "")))
+    assert win.minibar.color == AMBER and model.rowCount() == 0
+    assert win.minibar.lines[1][1] == "—"
+    win.close()
+
+
 def test_head_diff_uses_own_repo(app, pair, monkeypatch):
     def offline(*args):
         raise AssertionError("Local HEAD must never trigger a GitHub request")
