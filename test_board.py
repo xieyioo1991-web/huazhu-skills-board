@@ -106,7 +106,8 @@ def test_extra_and_nested(pair):
 
 def test_missing_or_bad(pair):
     r = scan([pair[0], pair[1] / "not-found"], snapshot(pair[0]), {})
-    assert r.rows[0].sides[1].mode == "error" and r.repos[1].err
+    assert r.rows[0].sides[1].mode == "unknown" and r.repos[1].err
+    assert r.rows[0].attention and not events(r, {})[1]
     r = scan(pair, {}, {})
     assert r.rows[0].sides[0].mode == "unknown"
     assert not events(r, {})[1]
@@ -152,12 +153,17 @@ def test_v61_retained(tmp_path):
             key=key,
             extra={"work/template.dwg": b"CAD", "runtime/version.json": b'{"version":"2026-12-26.1"}'},
         )
-    m = snapshot(p)
+    cmd(q, "init", "-b", "main")
     j = q / "skills" / key
     for k in range(24):
         x = j / ("cad_pool" if k < 6 else "work") / (str(k) + ".py")
         x.parent.mkdir(exist_ok=True)
         x.write_bytes(b"preserved")
+    commit(q)
+    cmd(q, "rm", "--cached", "-r", "skills/electrical-dwg/cad_pool",
+        *[f"skills/electrical-dwg/work/{i}.py" for i in range(6, 24)])
+    cmd(q, "commit", "-m", "retire workspace")
+    m = snapshot(p, cmd(q, "rev-parse", "HEAD"))
     (j / "cmdMngr.log").write_text("logs")
     (j / ".venv").mkdir()
     r = scan([p, q], m, {}).rows[0].sides[1]
@@ -224,6 +230,32 @@ def test_diverged_commits(pair):
     r = scan(pair, m, {})
     assert r.rows[0].sides[0].mode == "ahead"
     assert r.rows[0].sides[1].mode == "behind"
+
+
+def test_old_version_does_not_hide_independent_runtime_edit(pair):
+    d, run = pair
+    cmd(run, "init", "-b", "main")
+    first = commit(run)
+    install(run, "2.0.0", "github")
+    m = snapshot(run, commit(run))
+    cmd(run, "checkout", "--detach", first)
+    assert scan(pair, m, {}).rows[0].sides[1].mode == "behind"
+    put_file(run / "skills/demo", "app.py", b"independent")
+    result = scan(pair, m, {})
+    assert result.rows[0].sides[1].mode == "altered"
+    assert [kind for kind, _ in events(result, {})[1]] == ["unexpected"]
+
+
+def test_head_failure_does_not_hide_a_confirmed_official_change(pair, monkeypatch):
+    cmd(pair[1], "init", "-b", "main")
+    m = snapshot(pair[1], commit(pair[1]))
+    monkeypatch.setattr("local.tree", lambda *unused: None)
+    result = scan(pair, m, {})
+    assert result.rows[0].sides[1].mode == "unknown" and not events(result, {})[1]
+    put_file(pair[1] / "skills/demo", "app.py", b"independent")
+    result = scan(pair, m, {})
+    assert result.rows[0].sides[1].mode == "samever"
+    assert [kind for kind, _ in events(result, {})[1]] == ["unexpected"]
 
 
 def test_sparse_pr(pair):
@@ -542,10 +574,12 @@ def test_electrical_retained_from_old_head(tmp_path):
     dev, run = tmp_path / "dev", tmp_path / "run"
     for p in (dev, run):
         root = install(p, key=ELECTRIC, extra={"runtime/version.json": b'{"version":"2.0.0"}'})
-    m = snapshot(dev)
     old = put_file(root, "cad_pool/old.py")
     cmd(run, "init", "-b", "main")
-    commit(run)
+    previous = commit(run)
+    old.unlink()
+    m = snapshot(dev, commit(run))
+    cmd(run, "checkout", "--detach", previous)
     for data, gitdiff, mode in [(b"fixture", 0, "ok"), (b"edit", 1, "samever"), (None, 1, "ok")]:
         if data is None:
             old.unlink()
@@ -631,7 +665,9 @@ def test_retired_workspace_requires_evidence(retired_workspace):
 
     assert check(main).mode == "ok"
     assert scan(roots[::-1], main, {}).rows[0].sides[0].mode == "samever"
-    assert check(main | {"sha": "f" * 40}).mode == "samever"
+    unknown = check(main | {"sha": "f" * 40})
+    assert unknown.mode == "unknown" and unknown.pending
+    assert not changes(unknown.files, {k.split("/", 1)[1]: v[0] for k, v in main["files"].items()})
     # The same paths become official again. No EOL exception applies.
     reinstated = {ELECTRIC + "/" + k: (gitsha(v), len(v)) for k, v in published.items()}
     tracked = check(main | {"sha": middle, "files": main["files"] | reinstated})
@@ -661,7 +697,7 @@ def test_retired_workspace_history_retry(retired_workspace, monkeypatch):
 
     monkeypatch.setattr(local, "git", flaky)
     history = {}
-    checks = [(False, 1, "samever"), (False, 2, "ok"), (False, 2, "ok"), (True, 3, "ok")]
+    checks = [(False, 1, "unknown"), (False, 2, "ok"), (False, 2, "ok"), (True, 3, "ok")]
     for full, count, mode in checks:
         side = scan(roots, main, {}, full=full, history=history).rows[0].sides[1]
         assert side.mode == mode and len(calls) == count
@@ -713,3 +749,224 @@ def test_head_comparison_is_local_only(tmp_path, monkeypatch):
     assert len(calls) == 1
     monkeypatch.setattr("engine.git", lambda *a, **kw: "2000001")
     assert "超过 2 MB" in diff_text(left, Side(), "text", repo)
+
+
+def test_unrelated_update_cold_warm_restart(retired_workspace, monkeypatch):
+    """Two main snapshots, with only the OTHER skill changing. No local Git update."""
+    import json
+    from engine import Engine
+    roots, old, root, published, middle = retired_workspace
+    newer = "f" * 40
+    side = "b" * 40
+    mock = GitHub.__new__(GitHub)
+    network = []
+
+    def api(path):
+        network.append(path)
+        assert path.startswith("commits?sha=" + newer)
+        return [{"sha": newer, "parents": [{"sha": old["sha"]}, {"sha": side}]},
+                {"sha": side, "parents": []}]
+
+    mock.api = api
+    # A genuine change to another skill in the same repository.
+    install(roots[0], key="other")
+    install(roots[1], key="other")
+    put_file(roots[0] / "skills/other", "app.py", b"other-v2")
+    new = snapshot(roots[0], newer)
+    mock.main = lambda *args: new
+    monkeypatch.setattr("engine.identify", lambda *_: True)
+    monkeypatch.setattr("engine.GitHub", lambda: mock)
+    monkeypatch.setattr("engine.save", lambda *_: None)
+    agent = Engine()
+    agent.main = old
+    r = scan(roots, old, {})
+    state, _ = events(r, None)
+    updated = agent.get_main(roots)
+    assert network and updated["lineage"] == [newer, old["sha"]]
+    assert side not in updated["lineage"]
+    for cache, hist in [({}, {}), ({}, {})]:
+        for full in (False, False, True):
+            m = json.loads(json.dumps(updated))
+            result = scan(roots, m, {}, cache, full, history=hist)
+            rows = {r.key: r for r in result.rows}
+            t = rows[ELECTRIC].sides[1]
+            assert not rows[ELECTRIC].attention and t.mode == "ok" and not t.pending
+            assert set(t.retained) == set(published) and t.gitdiff == len(published)
+            assert rows["other"].sides[1].mode == "samever"
+            state, notice = events(result, state)
+            assert not any("电气" in text for _, text in notice)
+
+
+def test_missing_commit_does_not_hide_real_changes(retired_workspace):
+    roots, m, root, published, middle = retired_workspace
+    cmd(roots[1], "update-ref", "refs/remotes/origin/main", m["sha"])
+    # Neither a ref name nor a chain left over from an earlier scan proves ancestry.
+    unseen = m | {"sha": "f" * 40, "lineage": [m["sha"]]}
+    pending = scan(roots, unseen, {})
+    t = pending.rows[0].sides[1]
+    assert t.mode == "unknown" and t.pending
+    assert not events(pending, {})[1]
+    assert not changes(pending.rows[0].remote.files, t.files)
+    assert set(changes(t.headfiles, t.worktree_files)) == set(published)
+    put_file(root, "runtime/cad-pool/pool.ps1", b"edited\n")
+    changed = scan(roots, unseen, {})
+    t = changed.rows[0].sides[1]
+    assert t.mode == "samever" and t.pending
+    assert changes(changed.rows[0].remote.files, t.files) == {"runtime/cad-pool/pool.ps1": "修改"}
+    state, notices = events(changed, {})
+    assert [n[0] for n in notices] == ["unexpected"]
+    assert not events(scan(roots, m, {}), state)[1]
+
+
+def test_new_executable_in_retired_path_not_silently_ignored(retired_workspace):
+    roots, m, root, _, _ = retired_workspace
+    for key in ("work/unknown.py", "cad_pool/another.ps1"):
+        put_file(root, key)
+    row = scan(roots, m, {}).rows[0]
+    assert row.sides[1].mode == "samever"
+    assert changes(row.remote.files, row.sides[1].files) == {
+        "work/unknown.py": "新增", "cad_pool/another.ps1": "新增"}
+
+
+def test_every_skill_static_release_and_real_changes(tmp_path):
+    from versions import LABELS
+    roots = [tmp_path / "dev", tmp_path / "run"]
+    paths = [k if k != "pkpm-to-bimcraft" else "villa-frame-pkpm-modeling/extensions/" + k
+             for k in LABELS]
+    assert len(paths) >= 17
+    for root in roots:
+        for n in paths:
+            install(root, key=n, extra={"assets/file.dwg": b"\x00test", "VERSION": b"1.0.0",
+                    "runtime/version.json": b'{"version":"1.0.0"}',
+                    "runtime/current.json": b'{"version":"1.0.0"}'})
+    m = snapshot(roots[0])
+    cache = {}
+    for full in (True, False):
+        result = scan(roots, m, {}, cache, full)
+        assert len(result.rows) == len(paths)
+        assert all(not x.attention and x.sides[1].mode == "ok" for x in result.rows)
+    for edit in ("modify", "delete", "new"):
+        for n in paths:
+            path = roots[1] / "skills" / n
+            if edit == "modify":
+                put_file(path, "assets/file.dwg", b"different")
+            elif edit == "delete":
+                (path / "assets/file.dwg").unlink()
+            else:
+                put_file(path, "assets/file.dwg", b"\x00test")
+                put_file(path, "runtime/added.py")
+        for full in (False, True):
+            result = scan(roots, m | {"sha": "e" * 40}, {}, cache, full)
+            for row in result.rows:
+                assert row.sides[0].mode == "ok"
+                assert row.sides[1].mode == "samever" and row.attention, row.key
+                assert len(changes(row.remote.files, row.sides[1].files)) == 1
+            assert len(events(result, {})[1]) == len(paths)
+    for n in paths:
+        (roots[1] / "skills" / n / "runtime/added.py").unlink()
+    assert all(not row.attention for row in scan(roots, m, {}, cache, False).rows)
+
+
+def test_unavailable_evidence_no_unexpected(pair):
+    main = snapshot(pair[0])
+    install(pair[1], body="different")
+    offline = scan(pair, main, {}, errors=("offline", ""))
+    assert offline.rows[0].sides[1].mode == "unknown"
+    assert not any(n == "unexpected" for n, _ in events(offline, None)[1])
+    assert scan(pair, main, {}).rows[0].sides[1].mode == "samever"
+
+
+def test_lineage_outage_then_resume_on_first_parent(retired_workspace):
+    roots, old, _, published, _ = retired_workspace
+    gh = GitHub.__new__(GitHub)
+    tip, step = "f" * 40, "e" * 40
+    new = old | {"sha": tip}
+    # The second parent exists locally but cannot prove main history.
+    responses = [
+        [{"sha": "a" * 40, "parents": [{"sha": old["sha"]}]},
+         {"sha": tip, "parents": [{"sha": step}, {"sha": old["sha"]}]}],
+        None,
+        [{"sha": step, "parents": [{"sha": old["sha"]}]}],
+    ]
+    calls = []
+
+    def api(path):
+        calls.append(path)
+        response = responses.pop(0)
+        if response is None:
+            raise Unavailable("temporary failure")
+        return response
+
+    gh.api = api
+    partial = gh.with_lineage(new, roots)
+    assert partial["lineage"] == [tip, step]
+    result = scan(roots, partial, {})
+    assert result.rows[0].sides[1].mode == "unknown"
+    state, notes = events(result, {})
+    assert not notes
+    done = gh.with_lineage(partial, roots)
+    assert done["lineage"] == [tip, step, old["sha"]]
+    assert gh.with_lineage(done, roots) == done and len(calls) == 3
+    assert calls[1] == calls[2] and step in calls[1]
+    result = scan(roots, done, {})
+    side = result.rows[0].sides[1]
+    assert side.mode == "ok" and set(side.retained) == set(published)
+    assert not events(result, state)[1]
+
+
+def test_shallow_negative_is_inconclusive_but_positive_still_counts(retired_workspace, monkeypatch):
+    import local
+    roots, m, root, published, _ = retired_workspace
+    git = local.git
+    monkeypatch.setattr(local, "git", lambda root, *args, **kw:
+                        "true" if "--is-shallow-repository" in args else git(root, *args, **kw))
+    put_file(root, "cad_pool/other.ps1")
+    result = scan(roots, m, {})
+    side = result.rows[0].sides[1]
+    assert side.mode == "unknown" and set(side.retained) == set(published)
+    assert set(side.pending) == {"cad_pool/other.ps1"}
+    assert not events(result, {})[1]
+
+
+def test_metadata_unavailable_and_true_changes(pair):
+    m = snapshot(pair[0])
+    m.update(errors=["demo"], versions={"demo": ["读取失败", "下次联网重试"]})
+    res = scan(pair, m, {})
+    assert [s.mode for s in res.rows[0].sides] == ["unknown", "unknown"]
+    assert not events(res, None)[1]
+    install(pair[1], body="real edit")
+    res = scan(pair, m, {})
+    assert res.rows[0].sides[1].mode == "altered"
+    assert [k for k, _ in events(res, None)[1]] == ["unexpected"]
+
+
+def test_all_skills_both_sides_equal_version_and_same_size(tmp_path):
+    from versions import LABELS
+    roots = [tmp_path / "dev", tmp_path / "run"]
+    for root in roots:
+        for name in LABELS:
+            key = "villa-frame-pkpm-modeling/extensions/" + name if name == "pkpm-to-bimcraft" else name
+            install(root, key=key, extra={"rules/template.bin": b"abc",
+                    "runtime/current.json": b'{"version":"1"}', "runtime/version.json": b'{"version":"1"}',
+                    "VERSION": b"1"})
+    m = snapshot(roots[0])
+    cache = {}
+    pristine = scan(roots, m, {}, cache)
+    assert len(pristine.rows) == len(LABELS)
+    state, _ = events(pristine, {})
+    for i, root in enumerate(roots):
+        for row in pristine.rows:
+            p = root / "skills" / row.key / "rules/template.bin"
+            stat = p.stat()
+            p.write_bytes(b"xyz")
+            os.utime(p, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        result = scan(roots, m, {}, cache, True)
+        for row in result.rows:
+            assert row.sides[i].mode == "samever" and row.sides[1-i].mode == "ok"
+            assert changes(row.remote.files, row.sides[i].files) == {"rules/template.bin": "修改"}
+        next_state, notices = events(result, state)
+        assert [k for k, _ in notices] == [("devcode", "unexpected")[i]] * len(LABELS)
+        assert not events(result, next_state)[1]
+        for row in pristine.rows:
+            put_file(root / "skills" / row.key, "rules/template.bin", b"abc")
+        assert all(not row.attention for row in scan(roots, m, {}, cache, True).rows)

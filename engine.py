@@ -4,6 +4,7 @@ from upstream import GitHub, Unavailable, load, save, gitsha, identify, project_
 from versions import label
 from local import (
     Side, discover, repo_scan, partition, scan_side, missing, git, resolve, retain_workspace_history,
+    RETIRED_PATHS,
 )
 
 NOTICES = {
@@ -96,9 +97,11 @@ class Result:
 
 def classify(side, gh, base, role, remote_known):
     if side.errors:
-        return "error", "读取异常"
+        return "unknown", "读取待核实"
     if not side.present:
-        return ("error" if side.reason in ("目录不可用", "应有目录缺失") else "empty"), side.reason
+        if side.reason == "目录不可用":
+            return "unknown", side.reason
+        return ("error" if side.reason == "应有目录缺失" else "empty"), side.reason
     if side.ver in ("缺少入口", "无效版号"):
         # The inventory is readable. Keep the file list available for diagnosis.
         return "error", side.ver
@@ -113,6 +116,10 @@ def classify(side, gh, base, role, remote_known):
             + ("main 有变化" if gh.files != base else "main 无变化")
         )
     if side.files == gh.files:
+        if side.pending:
+            return "unknown", "历史待核实"
+        if gh.ver == "读取失败":
+            return "unknown", "正式版号待核实"
         return "ok", "与 main 一致"
     if side.ver == gh.ver and side.ver not in ("未独立标版", "未标版", "读取失败", "—"):
         return "samever", "同版有差异"
@@ -127,17 +134,19 @@ def classify(side, gh, base, role, remote_known):
             return ("altered", "本地有变动") if role else ("ahead", "本机有更新")
         if not role:
             return "both", "双方有变化"
+        # An older label cannot rule out additional on-machine edits.
+        return "altered", "双方有变化"
     if role and older(side.ver, gh.ver):
         return "behind", "版本较旧"
     if not role and older(side.ver, gh.ver) and side.gitdiff == 0:
         return "behind", "版本较旧"
-    return ("altered", "内容待核") if role else ("different", "内容不同")
+    return ("altered", "内容有差异") if role else ("different", "内容不同")
 
 
 def historical(repo, main, n, side, cache, keys):
-    if not repo.head or not side.files or not main or not repo.base:
+    if not repo.head or not side.files or not main:
         return ""
-    key = (main, n, fingerprint(side.files))
+    key = (repo.root, main, n, fingerprint(side.files))
     if key in cache:
         return cache[key]
     # Look up the entry blob in the first-parent history, then prove the entire file set.
@@ -148,6 +157,7 @@ def historical(repo, main, n, side, cache, keys):
     raw = (
         git(
             repo.root.parent,
+            "--no-replace-objects",
             "log",
             "--first-parent",
             "--format=@%H",
@@ -167,7 +177,7 @@ def historical(repo, main, n, side, cache, keys):
         if l.startswith("@"):
             sha = l[1:]
         if l.startswith(":") and l.split()[3] == mh and sha:
-            data = git(repo.root.parent, "ls-tree", "-r", "-z", sha, "--", path, raw=True)
+            data = git(repo.root.parent, "--no-replace-objects", "ls-tree", "-r", "-z", sha, "--", path, raw=True)
             if not data:
                 continue
             hist = {}
@@ -178,7 +188,8 @@ def historical(repo, main, n, side, cache, keys):
             if partition(hist, keys)[n] == side.files:
                 match = sha
                 break
-    cache[key] = match
+    if match:
+        cache[key] = match
     return match
 
 
@@ -227,16 +238,23 @@ def scan(roots, m, pulls, cache=None, full=True, errors=("", ""), history=None):
             else:
                 try:
                     p = (repo.root / n).resolve(strict=True)
-                    s = scan_side(p, n, gh.files, heads[i].get(n), keys, cache, full, runtime=bool(i))
-                    if i == 1 and n == "electrical-dwg" and gh.mode == "official" and not s.errors:
-                        retain_workspace_history(s, gh.files, repo, m.get("sha") or "", history, full)
+                    s = scan_side(p, n, gh.files, heads[i].get(n), keys, cache, full)
+                    if i == 1 and n in RETIRED_PATHS and gh.mode == "official" and not s.errors:
+                        retain_workspace_history(s, gh.files, repo, m.get("sha") or "", history, full, n)
                 except (OSError, RuntimeError) as e:
                     s = Side(errors=[str(e)])
                 if not s.errors and s.files != gh.files and gh.files and s.files != bases[i].get(n):
                     s.historical = m.get("past", {}).get(n, {}).get(
                         fingerprint(s.files), ""
-                    ) or historical(repo, m.get("sha"), n, s, history, keys)
+                    ) or historical(repo, repo.anchor, n, s, history, keys)
             s.mode, s.reason = classify(s, gh, bases[i].get(n), i, bool(m))
+            if errors[0] and s.mode != "empty":
+                s.mode, s.reason = "unknown", "离线待核实"
+            elif repo.incomplete and s.mode not in ("empty", "error") and not (
+                s.present and gh.files and not s.errors and
+                any(s.files.get(k) != h for k, h in gh.files.items())
+            ):
+                s.mode, s.reason = "unknown", "Git 待核实"
             sides.append(s)
         rows.append(Row(n, gh, sides, [p for p in pulls.get("items", []) if n in p["versions"]]))
     groupids = [set(), set()]
@@ -274,7 +292,7 @@ class Engine:
         if not identify(roots):
             raise Unavailable("未识别华筑仓库，请检查 origin 或在本机设置 HZS_REPOSITORY。")
         gh = GitHub()
-        main = gh.main(self.main, roots)
+        main = gh.with_lineage(gh.main(self.main, roots), roots)
         if self.main and self.main["sha"] != main["sha"]:
             past = {k: dict(v) for k, v in self.main.get("past", {}).items()}
             for n, files in partition(self.main["files"], self.main["versions"]).items():
@@ -373,9 +391,9 @@ def events(res, last):
             t.present,
         ]
         old = before.get(r.key)
-        if old and (s.errors or res.repos[0].err):
+        if old and (s.mode == "unknown" or res.repos[0].err):
             current[:2] = old[:2]
-        if old and (t.errors or res.repos[1].err):
+        if old and (t.mode == "unknown" or res.repos[1].err):
             current[3:] = old[3:]
         if old:
             if current[1] != old[1]:
@@ -386,7 +404,7 @@ def events(res, last):
                 push("official", r.title + " 正式内容已更新")
         elif before and r.main:
             push("official", r.title + " 已加入 main")
-        if not t.errors and not res.repos[1].err:
+        if t.mode != "unknown" and not res.repos[1].err:
             if t.mode == "behind" and (not old or old[2:5] != current[2:5]):
                 push("behind", r.title + " 运行端待更新")
             if (

@@ -451,8 +451,13 @@ class Detail(QDialog):
                 lines += ["与共同基线比较    " + s.comparison]
             if repo.origin and res.main and repo.origin != res.main["sha"]:
                 lines += ["origin/main 的本机记录与线上快照不一致。"]
+            if repo.anchor and repo.anchor != res.main.get("sha"):
+                lines += ["历史核查起点    " + repo.anchor + "（已核实的 main 第一父链）"]
+            if s.pending:
+                lines += [s.pending_reason]
             for note, items in [
                 ("无法核验", s.errors),
+                ("来源待核实，未计入正式文件差异", sorted(s.pending)),
                 (
                     "历史保留（仍核对本地 HEAD）",
                     [
@@ -524,8 +529,10 @@ class Detail(QDialog):
             self.preview.setPlainText(msg)
             return
         diff = changes(self.left.files, self.right.files)
+        pending = 0 if a is None else len(self.left.pending.keys() | self.right.pending.keys())
         values = list(diff.values())
-        self.stats.setText("   ".join(f"{s} {values.count(s)}" for s in ("新增", "删除", "修改")))
+        self.stats.setText("   ".join(f"{s} {values.count(s)}" for s in ("新增", "删除", "修改"))
+                           + (f"   待核实 {pending}" if pending else ""))
         for k, change in sorted(diff.items(), key=lambda kv: (kv[0] != "SKILL.md", kv[0])):
             if self.filter.text().strip().lower() not in k.lower():
                 continue
@@ -544,6 +551,11 @@ class Detail(QDialog):
                     else f"已核对 {len(self.left.files)} 个文件，内容完全一致。"
                 )
             )
+            if not diff and pending:
+                msg = (f"已对照的 {len(self.left.files)} 个正式文件一致。"
+                       f"另有 {pending} 个本机文件的来源待核实，详见「核验依据」。")
+            if a == 0 and self.res.error:
+                msg = "尚未联网核实，以下对比使用上次缓存。\n\n" + msg
             if self.left.kept or self.right.kept:
                 msg += "\n\n本机保留文件见「核验依据」。"
             self.preview.setPlainText(msg)

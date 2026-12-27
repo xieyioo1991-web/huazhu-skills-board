@@ -49,7 +49,7 @@ from upstream import project_url, project, save, load, HOME
 from dialogs import Settings, Detail, async_do, openurl, when, pulls_dialog, pr_title
 
 APP = "华筑 Skills 版本看板"
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 UNMANAGED_LABEL = "未受管"
 
 
@@ -106,14 +106,24 @@ class Source(QWidget):
             if r.err:
                 self.summary = r.err
             stale = r.origin and res.main and r.origin != res.main["sha"] and not res.error
-            self.note = "缓存不同" if stale else r.status or "不可用"
-            if not r.err and self.i == 2 and not res.error and res.main:
-                bad = sum(row.sides[1].mode == "behind" for row in res.rows)
-                if bad:
-                    self.note = f"{bad} 项待更新"
+            self.note = "目录不可用" if r.err else "待核实"
+            if not r.err and not res.error and res.main:
+                modes = [row.sides[j].mode for row in res.rows]
+                bad = sum(m in ("error", "altered", "samever") for m in modes)
+                changed = sum(m not in ("ok", "empty", "unknown") for m in modes)
+                if j and bad:
+                    self.note = f"{bad} 项异常"
+                elif changed and (not j or changed != modes.count("behind")):
+                    self.note = f"{changed} 项差异"
+                elif "unknown" in modes:
+                    self.note = f"{modes.count('unknown')} 项待核实"
+                elif "behind" in modes:
+                    self.note = f"{modes.count('behind')} 项待更新"
+                elif "ok" in modes and all(m in ("ok", "empty") for m in modes):
+                    self.note = "已装文件一致"
             self.setToolTip(
                 r.summary()
-                + ("\n本地 origin/main 与线上 main 不同" if stale else "")
+                + ("\n本地 origin/main 与线上记录不同，文件已按 GitHub main 核对。" if stale else "")
                 + "\n点击打开实际目录"
             )
         self.setAccessibleName(self.title + " " + self.detail + " " + self.summary + " " + self.note)
@@ -136,7 +146,8 @@ class Source(QWidget):
         if self.note:
             cc = (
                 TEAL
-                if self.note in ("工作区干净", "正式版")
+                if self.note in ("工作区干净", "正式版", "已装文件一致")
+                else RED if self.note.endswith("项异常")
                 else AMBER
                 if self.note != "普通目录"
                 else SUB
@@ -205,6 +216,7 @@ class TableModel(QAbstractTableModel):
                         str(s.path or ""),
                         s.reason,
                         s.hint(),
+                        s.pending_reason,
                         headnote,
                         s.comparison,
                         *s.errors[:1],
@@ -476,7 +488,9 @@ class Floating(QWidget):
             (
                 "运行端待核对",
                 "—" if res.error else num(1, {"error", "behind", "altered", "samever", "unknown"}),
-                RED,
+                RED if not res.error and any(
+                    r.sides[1].mode in ("error", "altered", "samever") for r in res.rows
+                ) else AMBER,
             ),
             (
                 "开发端差异",
@@ -587,6 +601,7 @@ class Window(QMainWindow):
                 "本机保留项",
                 "嵌套扩展",
                 "开发端未提交",
+                "待核实",
             ]
         )
         self.filters.currentTextChanged.connect(self.status_changed)
@@ -846,18 +861,16 @@ class Window(QMainWindow):
             warn.append("PR 信息未核实 · " + res.prerror)
         if res.main.get("errors"):
             warn.append("部分版本声明未取得，将在下次检查时重试。")
-        if (
-            res.main
-            and any(r.origin and r.origin != res.main["sha"] for r in res.repos)
-            and not res.error
-        ):
-            warn.append("本机 origin/main 记录与线上不同，文件已按线上快照核对。")
+        # A stale origin/main describes Git's cache, not a skill difference.
+        # Keep it in the source tooltip and evidence, outside the alarm path.
+        if not res.error and any(s.pending for row in res.rows for s in row.sides):
+            warn.append("部分本机文件来源待核实，见「核验依据」。")
         for j, r in enumerate(res.repos):
             if r.err:
                 warn.append(("运行端" if j else "开发端") + "路径不可读 · " + r.err)
         self.warn("   ".join(warn))
         n = sum(r.attention for r in res.rows)
-        bad = any(r.sides[1].mode in ("error", "samever", "altered", "behind") for r in res.rows)
+        bad = any(r.sides[1].mode in ("error", "samever", "altered") for r in res.rows)
         col = RED if bad or res.shared else AMBER if n or warn else TEAL
         if res.error:
             col = AMBER
@@ -982,6 +995,7 @@ class Window(QMainWindow):
                 d.kept or t.kept,
                 r.extra,
                 bool(d.gitdiff),
+                "unknown" in mode or d.pending or t.pending,
             )[f]
 
         view = [r for r in rows if accept(r)]
@@ -1079,6 +1093,12 @@ def verify(app):
                 seconds=round(time.monotonic() - started, 1),
                 repo_errors=[p.err for p in r.repos],
                 shared=r.shared,
+                history=[p.anchor for p in r.repos],
+                audit={x.key: [
+                    dict(mode=s.mode, files=len(s.files), pending=sorted(s.pending),
+                         retained=len(s.retained), errors=len(s.errors))
+                    for s in x.sides
+                ] for x in r.rows},
                 files=[sum(len(row.sides[i].files) for row in r.rows) for i in range(2)],
                 skills=[
                     (
