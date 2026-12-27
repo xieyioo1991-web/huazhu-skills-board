@@ -557,6 +557,116 @@ def test_electrical_retained_from_old_head(tmp_path):
         assert ("cad_pool/old.py" in s.kept) == (gitdiff == 0)
 
 
+@pytest.fixture
+def retired_workspace(tmp_path):
+    """Old runtime checkout, a newer published workspace, then removal on main."""
+    dev, run = tmp_path / "dev", tmp_path / "run"
+    release = {
+        "runtime/version.json": b'{"version":"2.0.0"}',
+        "runtime/cad-pool/pool.ps1": b"current\n",
+    }
+    install(dev, key=ELECTRIC, extra=release)
+    root = install(run, key=ELECTRIC, extra=release)
+    old = {
+        "cad_pool/config.json": b'{"pool":1}\n',
+        "cad_pool/pool.ps1": b"old\n",
+        "cad_pool/test_pool.ps1": b"test\n",
+        "work/legacy/submit.ps1": b"review\n",
+    }
+    cmd(run, "init", "-b", "main")
+    for path, data in old.items():
+        put_file(root, path, data)
+    first = commit(run)
+    published = old | {"cad_pool/config.json": b'{"pool":2}\n', "cad_pool/pool.ps1": b"new\n"}
+    for path, data in published.items():
+        put_file(root, path, data)
+    middle = commit(run)
+    for path in old:
+        (root / path).unlink()
+    main = snapshot(run, commit(run))
+    cmd(run, "checkout", "--detach", first)
+    for path, data in published.items():
+        put_file(root, path, data.replace(b"\n", b"\r\n") if path.endswith(".ps1") else data)
+    return [dev, run], main, root, published, middle
+
+
+def test_retired_workspace_main_and_head(retired_workspace):
+    roots, main, root, published, _ = retired_workspace
+    cache, history = {}, {}
+    raw = {path: gitsha((root / path).read_bytes()) for path in published}
+    for full in (False, False, True):
+        result = scan(roots, main, {}, cache, full, history=history)
+        row = result.rows[0]
+        s = row.sides[1]
+        assert not row.attention and s.mode == "ok" and s.files == row.remote.files
+        assert s.retained == raw and set(s.kept) == set(raw)
+        assert s.gitdiff == 4
+        assert changes(s.headfiles, s.worktree_files) == dict.fromkeys(raw, "修改")
+        assert not events(result, {})[1]
+
+    # A real edit, even if copied from another historical path, must still alert.
+    put_file(root, "cad_pool/pool.ps1", b"test\r\n")
+    put_file(root, "runtime/cad-pool/pool.ps1", b"current\r\n")
+    put_file(root, "runtime/unknown.py", b"extra")
+    (root / "app.py").unlink()
+    for full in (False, True):
+        result = scan(roots, main, {}, cache, full, history=history)
+        row = result.rows[0]
+        assert row.attention and row.sides[1].mode == "samever"
+        assert changes(row.remote.files, row.sides[1].files) == {
+            "cad_pool/pool.ps1": "新增",
+            "runtime/cad-pool/pool.ps1": "修改",
+            "runtime/unknown.py": "新增",
+            "app.py": "删除",
+        }
+        assert [k for k, _ in events(result, {})[1]] == ["unexpected"]
+
+
+def test_retired_workspace_requires_evidence(retired_workspace):
+    roots, main, root, published, middle = retired_workspace
+    cache, history = {}, {}
+
+    def check(snapshot):
+        return scan(roots, snapshot, {}, cache, False, history=history).rows[0].sides[1]
+
+    assert check(main).mode == "ok"
+    assert scan(roots[::-1], main, {}).rows[0].sides[0].mode == "samever"
+    assert check(main | {"sha": "f" * 40}).mode == "samever"
+    # The same paths become official again. No EOL exception applies.
+    reinstated = {ELECTRIC + "/" + k: (gitsha(v), len(v)) for k, v in published.items()}
+    tracked = check(main | {"sha": middle, "files": main["files"] | reinstated})
+    assert tracked.mode == "samever" and not tracked.retained
+    # A local-only commit must never be used as main history.
+    put_file(root, "cad_pool/pool.ps1", b"local\n")
+    cmd(roots[1], "checkout", "-b", "unmerged")
+    commit(roots[1])
+    cmd(roots[1], "checkout", "--detach", "HEAD^")
+    put_file(root, "cad_pool/pool.ps1", b"local\n")
+    assert "cad_pool/pool.ps1" in check(main).files
+
+
+def test_retired_workspace_history_retry(retired_workspace, monkeypatch):
+    import local
+
+    roots, main, _, _, _ = retired_workspace
+    original = local.git
+    calls = []
+
+    def flaky(root, *args, **kwargs):
+        if "log" in args and "--first-parent" in args:
+            calls.append(args)
+            if len(calls) == 1:
+                return None
+        return original(root, *args, **kwargs)
+
+    monkeypatch.setattr(local, "git", flaky)
+    history = {}
+    checks = [(False, 1, "samever"), (False, 2, "ok"), (False, 2, "ok"), (True, 3, "ok")]
+    for full, count, mode in checks:
+        side = scan(roots, main, {}, full=full, history=history).rows[0].sides[1]
+        assert side.mode == mode and len(calls) == count
+
+
 @pytest.mark.parametrize(
     "name,path",
     [

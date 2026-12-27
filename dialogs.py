@@ -453,7 +453,14 @@ class Detail(QDialog):
                 lines += ["origin/main 的本机记录与线上快照不一致。"]
             for note, items in [
                 ("无法核验", s.errors),
-                ("本机保留", s.kept),
+                (
+                    "历史保留（仍核对本地 HEAD）",
+                    [
+                        k + "    " + s.retained_sources.get(k, "与本地 HEAD 一致")
+                        for k in sorted(s.retained)
+                    ],
+                ),
+                ("本机保留", [k for k in s.kept if k not in s.retained]),
                 ("排除项（目录不展开）", s.excluded),
             ]:
                 if items:

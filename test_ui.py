@@ -1,6 +1,7 @@
 from test_board import (
     pair as pair,
     installation as installation,
+    retired_workspace as retired_workspace,
     install,
     snapshot,
     cmd,
@@ -176,6 +177,32 @@ def test_local_files_filters_and_details(app, installation, monkeypatch):
                 detail.pair.setCurrentIndex(3)
                 assert detail.files.count() == 0
             detail.close()
+    win.close()
+
+
+def test_retired_workspace_details(app, retired_workspace):
+    roots, main, _, published, middle = retired_workspace
+    result = scan(roots, main, {})
+    win = Window(False)
+    visible(win)
+    win.update_data(result)
+    win.tab(2)  # Needs attention
+    assert win.grid.model().rowCount() == 0
+    win.reset()
+    win.filters.setCurrentIndex(11)  # Retained files
+    assert [r.key for r in win.grid.model().rows] == [ELECTRIC]
+    d = Detail(result.rows[0], result, win)
+    visible(d)
+    for index in (1, 2):
+        d.pair.setCurrentIndex(index)
+        assert d.files.count() == 0
+    evidence = d.evidence.toPlainText()
+    assert "历史保留" in evidence and middle[:12] in evidence
+    assert evidence.count("仅换行不同") == 3
+    d.pair.setCurrentIndex(d.pairs.index((None, 2)))
+    assert {d.files.item(i).data(Qt.UserRole) for i in range(d.files.count())} == set(published)
+    wait_for(lambda: "原文件" in d.preview.toPlainText())
+    d.close()
     win.close()
 
 
