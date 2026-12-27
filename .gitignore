@@ -1,0 +1,30 @@
+# Local environments and packaging
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.py[cod]
+dist/
+build/
+buildcache/
+*.spec
+board.ico
+*.exe
+*.zip
+*.log
+
+# Personal settings, credentials and private snapshots
+.env
+.env.*
+*.pem
+*.key
+settings.json
+events.json
+main.json
+prs.json
+verification.json
+dashboard.png
+check-data/
+.idea/
+.vscode/
