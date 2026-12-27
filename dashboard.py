@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QStyle,
     QStackedWidget,
     QApplication,
+    QCheckBox,
     QLineEdit,
     QComboBox,
 )
@@ -49,6 +50,7 @@ from dialogs import Settings, Detail, async_do, openurl, when, pulls_dialog, pr_
 
 APP = "华筑 Skills 版本看板"
 VERSION = "1.0.2"
+UNMANAGED_LABEL = "未受管"
 
 
 class Source(QWidget):
@@ -566,6 +568,8 @@ class Window(QMainWindow):
             self.tabs.append(b)
             toolbar.addWidget(b)
         self.tabs[0].setChecked(True)
+        self.hide_unmanaged = QCheckBox("隐藏未受管")
+        self.hide_unmanaged.setToolTip("只隐藏运行端标为「未受管」的行，后台核验和提醒不变。")
         self.filters = QComboBox()
         self.filters.addItems(
             [
@@ -578,14 +582,15 @@ class Window(QMainWindow):
                 "仅本机",
                 "仅 GitHub",
                 "稀疏未选",
-                "未受管",
+                UNMANAGED_LABEL,
                 "共用目录或文件",
                 "本机保留项",
                 "嵌套扩展",
                 "开发端未提交",
             ]
         )
-        self.filters.currentIndexChanged.connect(self.display)
+        self.filters.currentTextChanged.connect(self.status_changed)
+        self.hide_unmanaged.toggled.connect(self.visibility_changed)
         self.search = QLineEdit()
         self.search.addAction(icon("search", FAINT), QLineEdit.LeadingPosition)
         self.search.setPlaceholderText("查找技能或版本")
@@ -595,7 +600,7 @@ class Window(QMainWindow):
         self.search.textChanged.connect(self.display)
         self.allpr = btn("PR 列表", self.prview, "pr", "flat")
         self.allpr.setToolTip("查看全部开放 PR，包括未涉及技能的 PR")
-        put(toolbar, None, self.allpr, 6, self.filters, 7, self.search)
+        put(toolbar, None, self.allpr, 6, self.hide_unmanaged, 7, self.filters, 7, self.search)
         self.grid = Grid(self.detail)
         self.stack = QStackedWidget()
         self.stack.addWidget(self.grid)
@@ -882,9 +887,6 @@ class Window(QMainWindow):
         )
         for src in self.sources:
             src.sync(res)
-        counts = [len(res.rows), sum(r.here for r in res.rows), n, sum(bool(r.prs) for r in res.rows)]
-        for b, title, count in zip(self.tabs, ["全部技能", "本机已有", "需关注", "待合并"], counts):
-            b.setText(f"{title}  {count}")
         self.allpr.setText(
             "PR 列表" + ("  ·  " + str(len(res.pulls["items"])) if "items" in res.pulls else "")
         )
@@ -911,10 +913,33 @@ class Window(QMainWindow):
                     6500,
                 )
 
+    def status_changed(self, status):
+        if status == UNMANAGED_LABEL and self.hide_unmanaged.isChecked():
+            self.hide_unmanaged.setChecked(False)
+        else:
+            self.display()
+
+    def visibility_changed(self, hide):
+        if hide and self.filters.currentText() == UNMANAGED_LABEL:
+            self.filters.setCurrentIndex(0)
+        else:
+            self.display()
+
     def display(self, *a):
         if not self.res:
             return
         rows = self.res.rows
+        if self.hide_unmanaged.isChecked():
+            rows = [r for r in rows if r.sides[1].reason != UNMANAGED_LABEL]
+        hidden = len(self.res.rows) - len(rows)
+        counts = [
+            len(rows),
+            sum(r.here for r in rows),
+            sum(r.attention for r in rows),
+            sum(bool(r.prs) for r in rows),
+        ]
+        for b, title, count in zip(self.tabs, ["全部技能", "本机已有", "需关注", "待合并"], counts):
+            b.setText(f"{title}  {count}")
         q = self.search.text().strip().casefold()
         f = self.filters.currentIndex()
 
@@ -952,7 +977,7 @@ class Window(QMainWindow):
                 r.here and not r.main and bool(self.res.main),
                 not r.here and r.main and not any(rp.err for rp in self.res.repos),
                 any(s.reason == "稀疏未选" for s in r.sides),
-                t.reason == "未受管",
+                t.reason == UNMANAGED_LABEL,
                 r.shared,
                 d.kept or t.kept,
                 r.extra,
@@ -966,7 +991,9 @@ class Window(QMainWindow):
         self.grid.verticalScrollBar().setValue(scroll)
         if not view:
             self.none.setText(
-                "当前没有需关注的技能" if self.idx == 2 and not q and not f else "没有符合条件的技能"
+                "当前没有需关注的技能"
+                if self.idx == 2 and not q and not f and not hidden
+                else "没有符合条件的技能"
             )
             self.clear.show()
         extra = sum(r.extra for r in view)
@@ -974,9 +1001,11 @@ class Window(QMainWindow):
             f"显示 {len(view) - extra} 个一级技能  ·  {extra} 个嵌套扩展     /     两端与"
             + ("缓存" if self.res.error else "正式版")
             + f"一致 {sum(all(s.mode == 'ok' for s in r.sides) for r in view if not r.extra)} 个一级技能"
+            + (f"  ·  已隐藏 {hidden} 项未受管" if hidden else "")
         )
 
     def reset(self):
+        self.hide_unmanaged.setChecked(False)
         self.search.clear()
         self.filters.setCurrentIndex(0)
         self.tab(0)

@@ -180,6 +180,57 @@ def test_local_files_filters_and_details(app, installation, monkeypatch):
     win.close()
 
 
+def test_hide_unmanaged_filter(app, tmp_path):
+    dev, run = tmp_path / "dev", tmp_path / "Skills" / "huazhu-website-skills"
+    section = "architectural-section-automation"
+    door = "architectural-door-window"
+    for key in (section, door, "missing", "broken"):
+        install(dev, key=key)
+    install(run, key=door)  # Installed here, even though this name can be unmanaged.
+    install(run, key="broken").joinpath("SKILL.md").write_bytes(b"")
+    main = snapshot(dev)
+    result = scan([dev, run], main, {})
+    rows = {r.key: r for r in result.rows}
+    assert rows[section].sides[1].reason == "未受管"
+    assert rows["missing"].sides[1].reason == "未安装"
+    assert rows["broken"].sides[1].mode == "error"
+
+    win = Window(False)
+    visible(win)
+    win.update_data(result)
+
+    def shown():
+        return {r.key for r in win.grid.model().rows}
+
+    assert not win.hide_unmanaged.isChecked() and shown() == set(rows)
+    win.hide_unmanaged.click()
+    assert shown() == {door, "missing", "broken"}
+    assert "已隐藏 1 项未受管" in win.summary.text()
+    assert win.tabs[0].text().endswith("  3")
+    assert len(result.rows) == 4
+    win.tab(2)
+    assert shown() == {"broken"}
+    win.tab(0)
+    win.filters.setCurrentText("缺少运行端")
+    assert shown() == {"missing"}
+    win.update_data(scan([dev, run], main, {}, full=False))
+    assert win.hide_unmanaged.isChecked() and shown() == {"missing"}
+    win.filters.setCurrentText("未受管")
+    assert not win.hide_unmanaged.isChecked() and shown() == {section}
+    win.hide_unmanaged.click()
+    assert win.filters.currentIndex() == 0 and shown() == {door, "missing", "broken"}
+    win.search.setText("建筑")
+    assert shown() == {door}
+    win.search.setText("建筑剖面")
+    assert not shown() and win.clear.isVisible()
+    win.clear.click()
+    assert not win.hide_unmanaged.isChecked() and shown() == set(rows)
+    win.hide_unmanaged.click()
+    win.update_data(scan([dev, tmp_path / "unavailable"], main, {}))
+    assert shown() == set(rows)  # An unreadable runtime is not unmanaged.
+    win.close()
+
+
 def test_retired_workspace_details(app, retired_workspace):
     roots, main, _, published, middle = retired_workspace
     result = scan(roots, main, {})
