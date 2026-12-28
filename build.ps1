@@ -10,7 +10,7 @@ $python=Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
 & $python -m pip install --disable-pip-version-check -r requirements.txt
 if ($LASTEXITCODE -ne 0) {throw 'Dependency installation failed'}
 $env:HZS_DATA=Join-Path $PSScriptRoot 'build\test-profile'
-& $python -B -m pytest -q test_board.py test_ui.py
+& $python -B -m pytest -q test_board.py test_ui.py test_worktrees.py
 if ($LASTEXITCODE -ne 0) {throw 'Tests failed'}
 & $python -B -c "from dashboard import *;a=create();assert mark().pixmap(128,128).save('board.ico','ICO')"
 if ($LASTEXITCODE -ne 0) {throw 'Icon build failed'}

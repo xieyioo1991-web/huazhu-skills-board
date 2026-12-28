@@ -44,12 +44,14 @@ from style import (
     mark,
     put,
 )
-from engine import Engine, defaults, events, fingerprint
+from engine import Engine, defaults, events, fingerprint, Row
+from local import Side
+from workspace_ui import Board
 from upstream import project_url, project, save, load, HOME
 from dialogs import Settings, Detail, async_do, openurl, when, pulls_dialog, pr_title
 
 APP = "华筑 Skills 版本看板"
-VERSION = "1.0.3"
+VERSION = "1.1.0"
 UNMANAGED_LABEL = "未受管"
 
 
@@ -163,6 +165,7 @@ class TableModel(QAbstractTableModel):
     def __init__(self):
         super().__init__()
         self.rows = []
+        self.trees = {}
         self.cached = False
         self.prcache = False
 
@@ -170,7 +173,7 @@ class TableModel(QAbstractTableModel):
         return 0 if parent.isValid() else len(self.rows)
 
     def columnCount(self, parent=QModelIndex()):
-        return 6
+        return 7
 
     def headerData(self, col, orient, role):
         if role == Qt.DisplayRole and orient == Qt.Horizontal:
@@ -180,6 +183,7 @@ class TableModel(QAbstractTableModel):
                 "GitHub  ·  main" + ("  (缓存)" if self.cached else ""),
                 "运行端",
                 "待合并 PR" + ("  (缓存)" if self.prcache else ""),
+                "工作树",
                 "",
             ][col]
 
@@ -188,6 +192,8 @@ class TableModel(QAbstractTableModel):
             return None
         r = self.rows[idx.row()]
         i = idx.column()
+        if i == 5 and role in (Qt.DisplayRole, Qt.ToolTipRole, Qt.AccessibleTextRole):
+            return "\n".join(t.name+' · '+t.state for t in self.trees.get(r.key,[])) or '未发现关联工作树'
         if role in (Qt.AccessibleTextRole, Qt.DisplayRole):
             if not i:
                 return r.title + " " + r.key
@@ -323,6 +329,15 @@ class Delegate(QStyledItemDelegate):
                     True,
                 )
                 draw(p, 17, 30, w - 19, 20, pr["versions"][row.key], SUB, 12)
+        elif col == 5:
+            tasks = idx.model().trees.get(row.key, [])
+            if not tasks:
+                draw(p, 17, 0, w - 20, h, "—", FAINT)
+            else:
+                dirty = sum(bool(t.dirty) for t in tasks)
+                conflict = any(t.level == 4 for t in tasks)
+                draw(p, 17, 7, w - 19, 22, f"{len(tasks)} 个任务", BLUE, 13, True)
+                draw(p,17,30,w-18,19,'模拟有冲突' if conflict else f'{dirty} 个有修改' if dirty else '查看详情',RED if conflict else AMBER if dirty else SUB,12)
         else:
             icon("next", FAINT).paint(p, 1, (h - 15) // 2, 15, 15)
         p.restore()
@@ -378,7 +393,7 @@ class Grid(QTableView):
     def resizeEvent(self, e):
         super().resizeEvent(e)
         w = self.viewport().width() - 30
-        widths = [int(w * n) for n in (0.24, 0.2, 0.19, 0.2)]
+        widths = [int(w * n) for n in (0.205, 0.18, 0.177, 0.18, 0.143)]
         for i, a in enumerate(widths + [w - sum(widths), 30]):
             self.setColumnWidth(i, a)
 
@@ -543,12 +558,19 @@ class Window(QMainWindow):
             "刷新", lambda: self.refresh(True), "refresh", "primary", "重新联网并逐文件核验 (F5)"
         )
         self.floatbtn = btn("隐藏小窗" if self.cfg["float"] else "显示小窗", self.toggle, "float")
+        self.nav = [
+            btn(s, lambda i=i: self.page(i), None, "tab")
+            for i, s in enumerate(["版本看板", "工作树", "任务历史"])
+        ]
+        for b in self.nav:
+            b.setCheckable(True)
+        self.nav[0].setChecked(True)
         put(
             header,
             logo,
             label("华筑 Skills", 20, INK, True),
             label("  /  ", 18, "#BAC6D6"),
-            label("版本看板", 17, SUB),
+            *self.nav,
             None,
             self.connection,
             6,
@@ -556,8 +578,11 @@ class Window(QMainWindow):
             btn("设置", self.settings, "settings"),
             self.refreshbtn,
         )
-        content = layout(None, True, (22, 16, 22, 10), 14)
-        box.addLayout(content)
+        self.pages = QStackedWidget()
+        home = QWidget()
+        self.pages.addWidget(home)
+        box.addWidget(self.pages, 1)
+        content = layout(home, True, (22, 16, 22, 10), 14)
         self.sources = [Source(i, lambda i=i: self.visit(i)) for i in range(3)]
         band = layout(g=14)
         content.addLayout(band)
@@ -617,6 +642,8 @@ class Window(QMainWindow):
         self.allpr.setToolTip("查看全部开放 PR，包括未涉及技能的 PR")
         put(toolbar, None, self.allpr, 6, self.hide_unmanaged, 7, self.filters, 7, self.search)
         self.grid = Grid(self.detail)
+        self.board = Board(self)
+        for page in self.board.pages:self.pages.addWidget(page)
         self.stack = QStackedWidget()
         self.stack.addWidget(self.grid)
         empty = QWidget()
@@ -662,11 +689,21 @@ class Window(QMainWindow):
         self.timer.setInterval(10000)
         self.timer.timeout.connect(self.poll)
         QShortcut(QKeySequence("F5"), self, activated=lambda: self.refresh(True))
-        QShortcut(QKeySequence("Ctrl+F"), self, activated=self.search.setFocus)
+        QShortcut(QKeySequence("Ctrl+F"), self, activated=lambda:self.pages.currentWidget().search.setFocus() if self.pages.currentIndex() else self.search.setFocus())
         if auto:
             self.tray.show()
             self.timer.start()
             QTimer.singleShot(20, self.start)
+
+    def page(self, i, key=None):
+        self.pages.setCurrentIndex(i)
+        for j, b in enumerate(self.nav):
+            b.setChecked(j == i)
+        if key and i == 1:
+            self.board.pages[0].select(key)
+        if key and i == 0:
+            self.reset()
+            self.search.setText(key)
 
     def start(self):
         if not all(self.cfg["roots"]):
@@ -728,6 +765,10 @@ class Window(QMainWindow):
             self.floatbtn.setText("隐藏小窗" if self.cfg["float"] else "显示小窗")
             if changed:
                 self.res = None
+                self.grid.model().trees = {}
+                self.board.tasks = []
+                self.board.history = []
+                for page in self.board.pages:page.update_list()
                 self.stack.setCurrentIndex(1)
                 self.none.setText("正在读取新目录…")
             self.refresh(True)
@@ -908,6 +949,7 @@ class Window(QMainWindow):
             f"只读监控   ·   本机每 10 秒检查   ·   GitHub 每 {self.cfg['minutes']} 分钟核验   ·   v{VERSION}"
         )
         self.last.setText("本机检查  " + when(res.checked))
+        if self.auto or "--verify" in sys.argv:self.board.request()
         if notify:
             scope = fingerprint(self.cfg["roots"])
             state, ev = events(res, self.state.get(scope))
@@ -941,14 +983,30 @@ class Window(QMainWindow):
     def display(self, *a):
         if not self.res:
             return
-        rows = self.res.rows
+        rows = list(self.res.rows)
+        trees = self.grid.model().trees
+        for key in sorted(trees.keys() - {r.key for r in rows}):
+            rows.insert(
+                0,
+                Row(
+                    key,
+                    Side(mode="empty"),
+                    [Side(mode="empty", reason="未检出"), Side(mode="empty", reason="未安装")],
+                    [],
+                ),
+            )
+        total=len(rows)
         if self.hide_unmanaged.isChecked():
             rows = [r for r in rows if r.sides[1].reason != UNMANAGED_LABEL]
-        hidden = len(self.res.rows) - len(rows)
+        hidden = total - len(rows)
+
+        def needs_attention(row):
+            return row.attention or any(t.level == 4 or t.issues for t in trees.get(row.key, []))
+
         counts = [
             len(rows),
-            sum(r.here for r in rows),
-            sum(r.attention for r in rows),
+            sum(r.here or r.key in trees for r in rows),
+            sum(needs_attention(r) for r in rows),
             sum(bool(r.prs) for r in rows),
         ]
         for b, title, count in zip(self.tabs, ["全部技能", "本机已有", "需关注", "待合并"], counts):
@@ -961,9 +1019,9 @@ class Window(QMainWindow):
             mode = (d.mode, t.mode)
             if (
                 self.idx == 1
-                and not r.here
+                and not (r.here or r.key in trees)
                 or self.idx == 2
-                and not r.attention
+                and not needs_attention(r)
                 or self.idx == 3
                 and not r.prs
             ):
@@ -973,6 +1031,7 @@ class Window(QMainWindow):
                 and q
                 not in " ".join(
                     [r.title, r.key, d.ver, t.ver, r.remote.ver, d.reason, t.reason]
+                    + [task.name+' '+task.branch+' '+task.versions.get(r.key,'') for task in trees.get(r.key,[])]
                     + [
                         p["title"] + " #" + str(p["num"]) + " " + p["versions"].get(r.key, "")
                         for p in r.prs
@@ -1039,6 +1098,9 @@ class Window(QMainWindow):
             self.settings()
 
     def detail(self, row, col):
+        if self.grid.model().trees.get(row.key) and (col == 5 or row not in self.res.rows):
+            self.page(1, row.key)
+            return
         d = Detail(row, self.res, self)
         if col == 4 and row.prs:
             d.tab(2)
@@ -1078,10 +1140,22 @@ def verify(app):
     w.start()
 
     def check():
-        if w.res and w.ready and not w.net and not w.busy:
+        if w.res and w.ready and not w.net and not w.busy and not w.board.running:
             r = w.res
             info = dict(
                 version=VERSION,
+                worktrees=len(w.board.tasks),
+                tree_error=w.board.error,
+                tree_audit=[
+                    dict(
+                        task=t.name,
+                        own=t.own,
+                        dirty=t.dirty,
+                        issues=t.issues,
+                        peers=[(p["level"], p["note"]) for p in t.comparisons],
+                    )
+                    for t in w.board.tasks
+                ],
                 main=r.main.get("sha"),
                 error=r.error,
                 prerror=r.prerror,
@@ -1094,11 +1168,19 @@ def verify(app):
                 repo_errors=[p.err for p in r.repos],
                 shared=r.shared,
                 history=[p.anchor for p in r.repos],
-                audit={x.key: [
-                    dict(mode=s.mode, files=len(s.files), pending=sorted(s.pending),
-                         retained=len(s.retained), errors=len(s.errors))
-                    for s in x.sides
-                ] for x in r.rows},
+                audit={
+                    x.key: [
+                        dict(
+                            mode=s.mode,
+                            files=len(s.files),
+                            pending=sorted(s.pending),
+                            retained=len(s.retained),
+                            errors=len(s.errors),
+                        )
+                        for s in x.sides
+                    ]
+                    for x in r.rows
+                },
                 files=[sum(len(row.sides[i].files) for row in r.rows) for i in range(2)],
                 skills=[
                     (
@@ -1117,6 +1199,8 @@ def verify(app):
                 info["detail"] = d.stats.text()
                 d.close()
             w.grab().save(str(HOME / "dashboard.png"))
+            w.page(1)
+            w.grab().save(str(HOME / "worktrees.png"))
             save("verification.json", info)
             w.quitapp()
         elif time.monotonic() - started > 150:
@@ -1130,6 +1214,14 @@ def verify(app):
 
 
 def main():
+    if "--register" in sys.argv:
+        from worktrees import register
+
+        try:
+            return register(sys.argv[1:])
+        except Exception as exc:
+            save("register-error.json", dict(error=str(exc), at=time.time()))
+            raise SystemExit(1)
     app = create()
     if "--verify" in sys.argv:
         verify(app)
@@ -1145,6 +1237,8 @@ def main():
     if not server.listen(name):
         return
     w = Window()
+    if "--worktrees" in sys.argv:
+        w.page(1)
     w.show()
 
     def activate():

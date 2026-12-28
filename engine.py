@@ -8,6 +8,7 @@ from local import (
 )
 
 NOTICES = {
+    "tree_conflict": ("工作树之间出现冲突", True),
     "devcode": ("开发端文件变化", False),
     "devver": ("开发端版本变化", False),
     "opened": ("新增待合并 PR", True),

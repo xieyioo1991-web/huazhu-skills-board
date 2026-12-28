@@ -25,6 +25,10 @@ main.json
 prs.json
 verification.json
 dashboard.png
+worktrees.png
+tasks.db*
+tree-alerts.json
+register-error.json
 check-data/
 .idea/
 .vscode/
