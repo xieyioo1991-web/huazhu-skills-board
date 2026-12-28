@@ -390,6 +390,10 @@ class GitHub:
                     complete = False
         return dict(
             num=num,
+            branch=item["head"].get("ref", "")
+            if project_id((item["head"].get("repo") or {}).get("full_name", ""))
+            else "",
+            state="open",
             title=item["title"],
             sha=head,
             versions=versions,
@@ -416,4 +420,37 @@ class GitHub:
                 m = self.api(f"pulls/{num}")
                 if m.get("merged_at"):
                     merged[str(num)] = m["merged_at"]
-        return dict(items=results, merged=merged, checked=time.time(), ref=main["sha"])
+        history = {p["num"]: p for p in previous.get("closed", [])}
+        for p in closed:
+            h = p.get("head") or {}
+            history[p["number"]] = dict(
+                num=p["number"],
+                state="closed",
+                merged=p.get("merged_at"),
+                merge_sha=p.get("merge_commit_sha"),
+                title=p.get("title", ""),
+                sha=h.get("sha", ""),
+                branch=h.get("ref", "")
+                if project_id((h.get("repo") or {}).get("full_name", ""))
+                else "",
+                versions=next(
+                    (
+                        v["versions"]
+                        for v in (old.get(p["number"]), history.get(p["number"]))
+                        if v and v.get("sha") == h.get("sha")
+                    ),
+                    {},
+                ),
+            )
+        try:
+            branches = {b["name"]: b["commit"]["sha"] for b in self.paged("branches")}
+        except Exception:
+            branches = None
+        return dict(
+            items=results,
+            merged=merged,
+            checked=time.time(),
+            ref=main["sha"],
+            closed=sorted(history.values(), key=lambda v: -v["num"]),
+            branches=branches,
+        )

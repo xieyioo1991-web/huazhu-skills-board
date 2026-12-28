@@ -1,6 +1,7 @@
 import re, json
 
 LABELS = {
+    "shear-wall-dwg": "剪力墙出图",
     "concrete-frame-dwg": "框架出图",
     "masonry-dwg": "砌体出图",
     "pkpm-masonry-modeling": "砌体 PKPM 建模",
