@@ -77,15 +77,51 @@ def creation(path, branch):
     return "", 0, log
 
 
+class GitFiles(dict):
+    """Object IDs with per-path mode and provenance, including projected sparse files."""
+
+    def __init__(self, source=None):
+        super().__init__(source or {})
+        self.modes = getattr(source, "modes", {}).copy()
+        self.on_disk = getattr(source, "on_disk", set()).copy()
+
+    def copy(self):
+        return GitFiles(self)
+
+    def select(self, keys):
+        out = GitFiles({k: self[k] for k in keys})
+        out.modes = {k: self.modes[k] for k in keys if k in self.modes}
+        out.on_disk = self.on_disk.intersection(keys)
+        return out
+
+
+def mode_diff(left, right, k):
+    a = getattr(left, "modes", {}).get(k)
+    b = getattr(right, "modes", {}).get(k)
+    if k in left and k in right and a and b and a != b:
+        return f"Git 文件模式    {a} → {b}"
+    return ""
+
+
+def file_changes(left, right):
+    out = changes(left, right)
+    if isinstance(left, GitFiles) and isinstance(right, GitFiles):
+        for k in left.modes.keys() & right.modes.keys():
+            if left.modes[k] != right.modes[k] and k in left and k in right:
+                out[k] = "修改 · 文件模式" if k in out else "文件模式"
+    return dict(sorted(out.items()))
+
+
 @lru_cache(maxsize=128)
 def inventory(root, sha):
     if not OID.fullmatch(sha):
         raise ValueError("未核实提交")
-    files = {}
+    files = GitFiles()
     for line in split0(run(root, "ls-tree", "-r", "-z", sha, raw=True)):
         meta, _, name = line.partition("\t")
         mode, kind, oid = meta.split()
         files[name] = oid
+        files.modes[name] = mode
     return files
 
 
@@ -114,16 +150,14 @@ def blob(t, k, oid):
 def commit_changes(t, c):
     before = inventory(t.path, c["parent"]) if c["parent"] else {}
     after = inventory(t.path, c["sha"])
-    return before, after, changes(before, after)
+    return before, after, file_changes(before, after)
 
 
 def commits_since(path, base, head, log):
     if not base or base == head:
         return []
     mine = {
-        sha
-        for sha, _, action in log
-        if action.startswith(("commit", "cherry-pick", "rebase (pick)", "rebase (finish)"))
+        sha for sha, _, action in log if action.startswith(("commit", "cherry-pick", "rebase (pick)"))
     }
     imported = {sha for sha, _, action in log if "Fast-forward" in action}
     items = []
@@ -177,6 +211,7 @@ class Task:
     behind: str = "待核实"
     locked: bool = False
     archived: bool = False
+    instance: str = ""
 
     @property
     def name(self):
@@ -213,6 +248,15 @@ class Task:
         return sum(c["kind"] == "本树提交" for c in self.commits)
 
     @property
+    def task_evidence(self):
+        """An imported HEAD can be in main even though this task has never been published."""
+        pr = self.remote.get("pr", {})
+        bound = pr.get("num") is not None and (
+            self.meta.get("pr") == pr["num"] or (self.branch and self.branch == pr.get("branch"))
+        )
+        return bool(self.own or (bound and pr.get("sha") == self.head and self.commits))
+
+    @property
     def level(self):
         return max((x["level"] for x in self.comparisons), default=0)
 
@@ -220,10 +264,12 @@ class Task:
     def state(self):
         pr = self.remote.get("pr", {})
         if self.archived:
-            return self.meta.get("outcome", "已移除 · 待核实")
+            return self.meta.get("outcome") or (
+                "已合并" if self.remote.get("archived_merged") else "已移除 · 待核实"
+            )
         if self.issues:
             return "待核实"
-        if self.remote.get("merged") and self.commits:
+        if self.remote.get("merged") and self.task_evidence:
             if self.dirty:
                 return "合并后有修改"
             return "已合并 · 待核查清理"
@@ -233,12 +279,14 @@ class Task:
             if not self.remote.get("prnum"):
                 return "PR 与本树有差异"
             return "PR 待合并"
-        if pr.get("merged") and self.commits:
+        if pr.get("merged") and self.task_evidence:
             return "PR 已合并 · 本树待核实"
         if pr.get("state") == "closed":
             return "PR 已关闭"
         if self.dirty:
             return "有未提交修改"
+        if self.commits and not self.task_evidence:
+            return "仅引入提交" if all(c["kind"] == "引入" for c in self.commits) else "提交归属待核实"
         if self.remote.get("pushed") == "已推送":
             return "已推送"
         if self.commits:
@@ -328,11 +376,12 @@ def diff_sources(t, kind, res=None, other=None):
         raise ValueError("未知基准")
 
     def pick(files):
-        return {
-            p: h
-            for p, h in files.items()
+        keys = [
+            p
+            for p in files
             if skill(p) in t.scope or (not skill(p) and p in t.delta and kind == "peer")
-        }
+        ]
+        return files.select(keys) if isinstance(files, GitFiles) else {k: files[k] for k in keys}
 
     return pick(left), pick(t.disk)
 
@@ -346,10 +395,8 @@ def text_diff(t, k, a, b, res=None, kind="", other=None):
         path = None
         if isleft and kind == "dev":
             path = res.repos[0].root.parent
-        elif isleft and kind == "peer":
-            path = other.path
-        elif (not isleft and t.disk.get(k) == oid) or (isleft and kind == "disk"):
-            path = t.path
+        elif k in getattr(files, "on_disk", ()):
+            path = other.path if isleft and kind == "peer" else t.path
         size = {}
         if path:
             try:
@@ -369,7 +416,11 @@ def text_diff(t, k, a, b, res=None, kind="", other=None):
             mode="official" if isleft and kind == "github" else "head",
         )
 
-    return diff_text(src(a, True), src(b, False), k, Repo(root=t.path / "skills", head=t.head))
+    mode = mode_diff(a, b, k)
+    if mode and a.get(k) == b.get(k):
+        return mode + "\n\n文件内容未变。"
+    diff = diff_text(src(a, True), src(b, False), k, Repo(root=t.path / "skills", head=t.head))
+    return mode + "\n\n" + diff if mode else diff
 
 
 def connection():
@@ -402,6 +453,7 @@ def annotate(root, t, fields):
 def summary(t):
     return dict(
         path=str(t.path),
+        instance=t.instance,
         branch=t.branch,
         head=t.head,
         birth=t.birth,
@@ -442,13 +494,16 @@ def register(argv):
     info = next((i for i in worklist(root) if Path(i["worktree"]).resolve() == path), None)
     if not info:
         raise ValueError("仅支持登记开发仓库的附属工作树")
-    t = identity(root, info)
+    saved = records(root)
+    t = identity(root, info, saved)
+    if t.issues:
+        raise ValueError(t.issues[0])
     fields = {k: v for k, v in vars(args).items() if k != "register" and v is not None}
     if args.skill and any(
         not re.fullmatch(r"[\w.-]+(?:/extensions/[\w.-]+)?", s) or not safe_path(s) for s in args.skill
     ):
         raise ValueError("请填写技能目录名")
-    t.meta = records(root).get(t.id, ({},))[0] | fields
+    t.meta = t.meta | fields
     t.scope = sorted(set(t.meta.get("skill", [])))
     if args.base:
         if (
@@ -467,7 +522,7 @@ def register(argv):
         t.base_source = ""
     # A short-lived task may disappear between two dashboard scans.
     if t.base and (args.pr or args.outcome):
-        t.commits = commits_since(path, t.base, t.head, t._log)
+        read_commits(t, saved)
         inspect_files(t)
         detect_name(t)
     t.updated = int(time.time())
@@ -486,24 +541,73 @@ def register(argv):
     return 0
 
 
-def identity(root, info):
+def worktree_instance(admin):
+    """The Git administrative directory survives a branch rename, detach, and reflog expiry."""
+    stat = admin.stat()
+    born = getattr(stat, "st_birthtime_ns", None)
+    # On systems without birth time, the gitdir pointer is created by 'worktree add'.
+    if born is None:
+        born = (admin / "gitdir").stat().st_mtime_ns
+    return fingerprint([admin.name, stat.st_dev, stat.st_ino, born])
+
+
+def identity(root, info, saved):
     path = Path(info["worktree"]).resolve()
     branch = info["branch"]
     t = Task(task_id(root, path, branch), path, branch, info.get("HEAD", ""), locked="locked" in info)
+    existing = [(key, data) for key, (_, data, removed) in saved.items() if not removed]
+    at_path = [(key, data) for key, data in existing if Path(data["path"]) == path]
     if "prunable" in info or not (path / ".git").is_file():
+        if len(at_path) == 1:
+            t.id = at_path[0][0]
+            t.meta = saved[t.id][0]
         t.issues.append("目录不可用，Git 仍保留登记")
         return t
-    if (
-        Path(run(path, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
-        != (root / ".git").resolve()
-    ):
+    common, admin = run(
+        path, "rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir"
+    ).splitlines()
+    if Path(common).resolve() != (root / ".git").resolve():
         raise ValueError("目录已指向另一仓库")
+    t.instance = worktree_instance(Path(admin))
     t.base, t.birth, log = creation(path, branch)
     t.base_source = "创建记录" if t.base else ""
     t._log = log
-    if t.birth:
-        t.id = fingerprint([t.id, t.birth, t.base])[:28]
+    matches = [(key, data) for key, data in existing if data.get("instance") == t.instance]
+    if not matches:
+        # Upgrade pre-instance snapshots in place only if their creation evidence agrees.
+        matches = [
+            (key, data)
+            for key, data in at_path
+            if not data.get("instance")
+            and (
+                (t.birth and t.birth == data.get("birth") and t.base == data.get("base"))
+                or (not t.birth and t.head == data.get("head") and t.branch == data.get("branch"))
+            )
+        ]
+    if len(matches) > 1:
+        raise ValueError("有多条工作树登记记录，归属待核实")
+    if matches:
+        t.id, prior = matches[0]
+        t.meta = saved[t.id][0]
+        t.birth = prior.get("birth") or t.birth
+        if t.meta.get("base"):
+            t.base, t.base_source = t.meta["base"], "任务登记"
+        elif prior.get("base"):
+            t.base, t.base_source = prior["base"], prior.get("base_source") or "已记录的基线"
+    else:
+        t.id = fingerprint([repo_key(root), t.instance])[:28]
+        while t.id in saved:
+            t.id = fingerprint([t.id, saved[t.id][2]])[:28]
     return t
+
+
+def read_commits(t, saved):
+    t.commits = commits_since(t.path, t.base, t.head, t._log)
+    prior = saved.get(t.id, ({}, {}))[1]
+    kinds = {c["sha"]: c["kind"] for c in prior.get("commits", [])}
+    for c in t.commits:
+        if c["kind"] == "关联提交" and c["sha"] in kinds:
+            c["kind"] = kinds[c["sha"]]
 
 
 def inspect_files(t):
@@ -514,7 +618,7 @@ def inspect_files(t):
     t.previous = inventory(t.path, t.base) if t.base else t.tracked
     t.index = t.tracked.copy()
     if any(line[0] not in " ?" for line in status):
-        t.index = {}
+        t.index = GitFiles()
         for item in split0(run(t.path, "ls-files", "--stage", "-z", raw=True)):
             meta, _, k = item.partition("\t")
             mode, oid, stage = meta.split()
@@ -523,6 +627,7 @@ def inspect_files(t):
                     t.issues.append("存在未解决的 Git 冲突")
             else:
                 t.index[k] = oid
+                t.index.modes[k] = mode
     t.disk = t.index.copy()
     for row in status:
         x, y, k = row[0], row[1], row[3:]
@@ -534,16 +639,19 @@ def inspect_files(t):
             if y == "D" or x == "D" and y == " ":
                 t.disk.pop(k, None)
             else:
-                t.updated = max(t.updated, int(p.stat().st_mtime))
+                # A staged blob may be deliberately absent from a sparse checkout.
+                if y != " " or p.is_file():
+                    t.updated = max(t.updated, int(p.stat().st_mtime))
                 if y != " ":
                     t.disk[k] = gitsha(read_disk(t.path, k))
+                    t.disk.on_disk.add(k)
                     if x == "?":
                         t.new[k] = "新增"
         except (OSError, ValueError):
             t.issues.append("读取异常 · " + k)
-    t.staged = changes(t.tracked, t.index)
+    t.staged = file_changes(t.tracked, t.index)
     t.unstaged = {k: v for k, v in changes(t.index, t.disk).items() if k not in t.new}
-    t.delta = changes(t.previous, t.disk)
+    t.delta = file_changes(t.previous, t.disk)
     paths = set(t.new) | set(t.unstaged) | set(t.staged)
     for c in t.commits:
         if c["kind"] == "本树提交":
@@ -565,7 +673,6 @@ def inspect_files(t):
         raise ValueError("扫描期间 HEAD 变化，请刷新")
 
 
-@lru_cache(maxsize=4096)
 def ancestor(path, h, tip):
     if not h or not tip or not OID.fullmatch(h) or not OID.fullmatch(tip):
         return None
@@ -576,6 +683,8 @@ def ancestor(path, h, tip):
 
 
 def publication(t, res):
+    # Limit ancestry memoization to this snapshot. A fetch may make missing objects readable.
+    contains = lru_cache(maxsize=4096)(ancestor)
     main = res.main or {}
     tip = main.get("sha") if not res.error else ""
     pulls = res.pulls or {}
@@ -589,13 +698,13 @@ def publication(t, res):
             t.behind = f"领先 {a}  ·  落后 {b}"
         else:
             anchor = history_anchor(t.path, main)
-            if anchor and ancestor(t.path, anchor, t.head):
+            if anchor and contains(t.path, anchor, t.head):
                 gap = main.get("lineage", [tip]).index(anchor)
                 t.behind = f"主干新增 {gap} 次 · 领先待核实"
     prs = (pulls.get("items", []) + pulls.get("closed", [])) if ok else []
 
     def match(p):
-        return (t.commits and p.get("sha") == t.head) or (
+        return (t.own and p.get("sha") == t.head) or (
             t.branch
             and p.get("branch") == t.branch
             and (p.get("state") == "open" or any(c["sha"] == p.get("sha") for c in t.commits))
@@ -610,17 +719,17 @@ def publication(t, res):
     deployed = {r.key: r.sides[1] for r in res.rows}
 
     def status(h):
-        inpr = ancestor(t.path, h, pr.get("sha"))
-        direct = bool(tip and h in main.get("lineage", [])) or ancestor(t.path, h, tip)
+        inpr = contains(t.path, h, pr.get("sha"))
+        direct = bool(tip and h in main.get("lineage", [])) or contains(t.path, h, tip)
         merged = direct or (
             pr.get("merged")
             and inpr
             and (
                 pr.get("merge_sha") in main.get("lineage", [])
-                or ancestor(t.path, pr.get("merge_sha"), tip)
+                or contains(t.path, pr.get("merge_sha"), tip)
             )
         )
-        published = ancestor(t.path, h, branches.get(t.branch)) if branches else None
+        published = contains(t.path, h, branches.get(t.branch)) if branches else None
         pushed = "待核实"
         if inpr or merged or published:
             pushed = "已推送"
@@ -640,7 +749,7 @@ def publication(t, res):
         )
 
     t.remote.update(status(t.head))
-    if not t.commits:
+    if not t.task_evidence:
         t.remote.update(merged=False, pushed="尚无任务提交" if t.base else "待核实")
     t.remote["verified"] = ok
     for c in t.commits:
@@ -670,25 +779,11 @@ def publication(t, res):
 
 def inspect(root, info, saved, res):
     try:
-        t = identity(root, info)
+        t = identity(root, info, saved)
         if t.issues:
-            old = next(
-                (
-                    k
-                    for k, (_, v, rem) in saved.items()
-                    if v["path"] == str(t.path) and v["branch"] == t.branch and not rem
-                ),
-                None,
-            )
-            if old:
-                t.id = old
             return t
-        t.meta = saved.get(t.id, ({},))[0]
-        if not t.base and t.meta.get("base"):
-            t.base = t.meta["base"]
-            t.base_source = "任务登记"
         t.updated = t._log[0][1] if t._log else t.birth
-        t.commits = commits_since(t.path, t.base, t.head, t._log)
+        read_commits(t, saved)
         inspect_files(t)
         publication(t, res)
         detect_name(t)
@@ -729,7 +824,11 @@ def released(root, t, res):
 
 def remember(root, tasks, saved, res):
     seen = {t.id for t in tasks}
+    live_paths = {t.path: t.instance for t in tasks}
     complete = not any(t.issues for t in tasks)
+    if complete and any(not rem and key not in seen for key, (_, _, rem) in saved.items()):
+        # An overlapping worktree add/remove must not turn a stale inventory into an archive.
+        complete = set(live_paths) == {Path(entry["worktree"]).resolve() for entry in worklist(root)}
     history = []
     with closing(connection()) as db, db:
         for t in tasks:
@@ -757,6 +856,9 @@ def remember(root, tasks, saved, res):
             if not stamp:
                 if not complete:
                     continue
+                live = live_paths.get(Path(s["path"]))
+                if live and (not s.get("instance") or s["instance"] == live):
+                    continue
                 stamp = int(time.time())
                 db.execute("UPDATE tasks SET removed=? WHERE id=?", (stamp, key))
             t = Task(
@@ -777,8 +879,13 @@ def remember(root, tasks, saved, res):
             released(root, t, res)
             if summary(t) != s:
                 db.execute("UPDATE tasks SET snapshot=? WHERE id=?", (json.dumps(summary(t)), key))
-            if t.remote.get("merged") or (pr.get("merged") and pr.get("sha") == t.head):
-                t.meta["outcome"] = "已合并"
+            # Never turn an inference into a manual registration (including on later GUI edits).
+            evidence = t.task_evidence and (
+                t.remote.get("merged") or (pr.get("merged") and pr.get("sha") == t.head)
+            )
+            if evidence and t.meta.get("outcome") == "已放弃":
+                t.issues.append("已放弃与合入证据不符，请复核。")
+            t.remote["archived_merged"] = bool(evidence)
             history.append(t)
     return sorted(history, key=lambda t: (not t.meta.get("star"), -t.removed))
 

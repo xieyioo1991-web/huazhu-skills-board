@@ -9,8 +9,8 @@ import tempfile
 import time
 
 from engine import changes, fingerprint
-from upstream import CREATE
-from worktrees import blob, inventory, run, safe_path
+from upstream import CREATE, gitsha
+from worktrees import blob, inventory, read_disk, run, safe_path
 
 LEVEL = ["无重叠", "共同文件", "同一函数", "行区间重叠", "Git 冲突"]
 
@@ -107,6 +107,29 @@ def risk(k, base, a, b):
     return 1, ""
 
 
+def merge_bytes(t, k):
+    """Only normalize a working file when Git confirms exactly that clean conversion."""
+    oid = t.disk.get(k)
+    if not oid or (k not in t.unstaged and k not in t.new):
+        return blob(t, k, oid)
+    raw = read_disk(t.path, k)
+    if gitsha(raw) != oid:
+        raise ValueError("文件在核对后发生变化")
+    if b"\r\n" not in raw:
+        return raw
+    # Do not run project-specific external clean filters in a read-only simulation.
+    attr = run(t.path, "check-attr", "-z", "filter", "--", k, raw=True).split(b"\0")
+    if len(attr) != 4 or attr[2] not in (b"unspecified", b"unset"):
+        raise ValueError("自定义过滤器需要单独核实")
+    expected = run(t.path, "hash-object", "--path=" + k, "--stdin", data=raw)
+    if expected == oid:
+        return raw
+    lf = raw.replace(b"\r\n", b"\n")
+    if gitsha(lf) == expected:
+        return lf
+    raise ValueError("无法验证 Git 文本转换")
+
+
 def compare(a, b):
     if a.issues or b.issues:
         raise ValueError("目录未完成扫描")
@@ -122,22 +145,26 @@ def compare(a, b):
         pending = []
         for k in paths:
             try:
-                buffers = [
-                    blob(t, k, data.get(k)) for t, data in [(a, parent), (a, a.disk), (b, b.disk)]
-                ]
+                buffers = [blob(a, k, parent.get(k)), merge_bytes(a, k), merge_bytes(b, k)]
                 if any(len(x) > 4_000_000 for x in buffers):
                     raise ValueError("大文件")
+                values = [
+                    buf if k in source else None
+                    for source, buf in zip((parent, a.disk, b.disk), buffers)
+                ]
+                if len(set(values)) < 3:
+                    continue
                 for dest, source, buf in zip(snapshots, (parent, a.disk, b.disk), buffers):
                     if k in source:
                         dest[k] = buf
                 detail[k] = risk(k, *buffers)
-            except (OSError, ValueError):
-                pending.append(k)
+            except (OSError, ValueError) as exc:
+                pending.append((k, str(exc)))
         if detail:
             for k in simulate(*snapshots):
                 detail[k] = (4, detail.get(k, (1, ""))[1])
-        for k in pending:
-            detail[k] = (-1, "缺少对象或文件过大")
+        for k, reason in pending:
+            detail[k] = (-1, reason)
     return dict(
         base=bases[0],
         paths=detail,
@@ -156,14 +183,8 @@ class Monitor:
         for t in tasks:
             t.comparisons = []
         for a, b in itertools.combinations(sorted(tasks, key=lambda x: x.id), 2):
-            keys = lambda t: set(t.delta) | set(t.staged) | set(t.unstaged) | set(t.new)
-            if (
-                not set(a.scope) & set(b.scope)
-                and not keys(a) & keys(b)
-                and not a.issues
-                and not b.issues
-            ):
-                continue
+            # Different creation bases can hide inherited changes. Compare against
+            # the pair's actual merge base before filtering out unrelated peers.
             pair = a.id, b.id
             trigger = fingerprint(
                 [
@@ -176,7 +197,15 @@ class Monitor:
                     b.issues,
                 ]
             )
-            dirty = fingerprint([{k: t.disk.get(k) for k in keys(t)} for t in (a, b)])
+            dirty = fingerprint(
+                [
+                    {
+                        k: (t.disk.get(k), k in t.unstaged or k in t.new)
+                        for k in t.staged.keys() | t.unstaged.keys() | t.new.keys()
+                    }
+                    for t in (a, b)
+                ]
+            )
             prev = self.cache.get(pair)
             stamp = now
             result = None
@@ -191,8 +220,10 @@ class Monitor:
                     result = compare(a, b)
                 except (OSError, ValueError, subprocess.SubprocessError) as exc:
                     result = dict(level=0, note="待核实 · " + str(exc), paths={})
-            if pair not in live:
+            if pair not in live and not result["note"]:
                 live[pair] = (trigger, dirty, stamp, result)
+            if not result["note"] and not result["paths"] and not set(a.scope) & set(b.scope):
+                continue
             for t, other in ((a, b), (b, a)):
                 t.comparisons.append(dict(result, peer=other.id, title=other.name))
         self.cache = live

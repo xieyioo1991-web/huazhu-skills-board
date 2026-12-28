@@ -29,7 +29,6 @@ from PySide6.QtWidgets import (
 )
 
 from dialogs import DiffColors, async_do, editor, openurl, when
-from engine import changes
 from style import (
     AMBER,
     BLUE,
@@ -51,7 +50,14 @@ from style import (
 from tree_conflicts import LEVEL, Monitor
 from upstream import CREATE, load, project_url, save
 from versions import label as skill_title
-from worktrees import annotate, commit_changes, diff_sources, scan_tasks, text_diff
+from worktrees import (
+    annotate,
+    commit_changes,
+    diff_sources,
+    file_changes,
+    scan_tasks,
+    text_diff,
+)
 
 
 def date(ts):
@@ -150,7 +156,7 @@ class TaskPainter(QStyledItemDelegate):
             )
             line(
                 62,
-                "最后记录  " + date(t.updated)
+                (t.issues[0] if t.issues else "最后记录  " + date(t.updated))
                 if t.archived
                 else (f"未提交 {t.dirty} 个文件" if t.dirty else "工作区干净")
                 if not t.issues
@@ -1086,7 +1092,7 @@ class TaskDialog(QDialog):
                 view.show_files(
                     a,
                     b,
-                    changes(a, b),
+                    file_changes(a, b),
                     "仓库差异" if kind in ("base", "head") else "本任务涉及的技能",
                     kind,
                     other,

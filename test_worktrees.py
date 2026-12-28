@@ -1,7 +1,12 @@
 """Exercise temporary Git repositories and real Qt views. No user data or network."""
 
+import json
+import subprocess
+import sys
+
 import pytest
-from PySide6.QtCore import QThreadPool
+from PySide6.QtCore import Qt, QThreadPool
+from PySide6.QtTest import QTest
 
 import upstream
 import worktrees as wt
@@ -10,7 +15,7 @@ from engine import changes, scan
 from test_board import cmd, commit, install, snapshot
 from test_board import pair as pair
 from test_ui import app as app
-from test_ui import visible
+from test_ui import visible, wait_for
 from tree_conflicts import Monitor, risk
 from workspace_ui import TaskDialog
 
@@ -203,3 +208,205 @@ def test_gui(app, setup):
     QThreadPool.globalInstance().waitForDone(3000)
     app.processEvents()
     w.quitapp()
+
+
+def advance(res, dev):
+    h = cmd(dev, "rev-parse", "main")
+    res.main = snapshot(dev, h)
+    res.pulls.update(ref=h, branches={"main": h})
+
+
+def test_history_after_main_sync_via_command_line(app, setup, monkeypatch):
+    res, tree, dev, base = setup
+    a = tree("sync")
+    monkeypatch.setenv("HZS_DATA", str(wt.HOME))
+
+    def register(*args):
+        subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(wt.Path(__file__).with_name("dashboard.py")),
+                "--register",
+                str(a),
+                *args,
+            ],
+            check=True,
+            timeout=30,
+        )
+
+    register("--title", "登记任务", "--base", base)
+    touch(dev, "upstream\n")
+    commit(dev)
+    cmd(a, "merge", "--ff-only", "main")
+    advance(res, dev)
+    t = wt.scan_tasks(res)[0][0]
+    assert t.commits[0]["merged"] and not t.remote["merged"]
+    assert t.state == "仅引入提交"
+    register("--outcome", "已放弃")
+    cmd(dev, "worktree", "remove", str(a))
+    w = Window(False)
+    visible(w)
+    w.update_data(res)
+    w.board.apply(res, *wt.scan_tasks(res))
+    w.page(2)
+    history = w.board.pages[1]
+    assert [x.text() for x in history.metrics] == ["1", "0", "1", "0"]
+    item = history.table.topLevelItem(0).data(0, Qt.UserRole)
+    assert (item.name, item.state) == ("登记任务", "已放弃")
+    w.quitapp()
+
+
+def test_cross_base_manual_button_and_automatic_check(app, setup):
+    res, tree, dev, _ = setup
+    old = tree("old")
+    touch(old, "topic\n")
+    commit(old)
+    touch(dev, "main\n")
+    commit(dev)
+    advance(res, dev)
+    later = old.parent / "later"
+    cmd(dev, "worktree", "add", "-b", "later", str(later), "main")
+    install(later, key="second")
+    commit(later)
+    w = Window(False)
+    visible(w)
+    w.update_data(res)
+    w.page(1)
+    page = w.board.pages[0]
+    w.board.request()
+    wait_for(lambda: not w.board.running, timeout=15000)
+    assert page.metrics[3].text() == "1"
+    assert all(t.level == 4 for t in w.board.tasks)
+    assert set(w.board.tasks[0].comparisons[0]["paths"]) == {"skills/demo/app.py"}
+    # A changed working file normally triggers a 60 s delay. The button must bypass it.
+    touch(later, "topic\n")
+    QTest.mouseClick(page.check, Qt.LeftButton)
+    wait_for(lambda: not w.board.running, timeout=15000)
+    assert page.metrics[3].text() == "0" and not w.board.error
+    touch(later, "another change\n")
+    QTest.mouseClick(page.check, Qt.LeftButton)
+    wait_for(lambda: not w.board.running, timeout=15000)
+    assert page.metrics[3].text() == "1" and all(t.level == 4 for t in w.board.tasks)
+    w.quitapp()
+
+
+def test_identity_persists_for_one_git_registration_only(setup):
+    res, tree, dev, base = setup
+    a = tree("topic")
+    wt.register(["--register", str(a), "--title", "任务 A", "--base", base, "--pr", "25"])
+    first = wt.scan_tasks(res)[0][0]
+    wt.annotate(dev, first, {"alias": "板筋任务", "star": True})
+    for args in [
+        ("branch", "-m", "renamed"),
+        ("switch", "--detach"),
+        ("switch", "renamed"),
+        ("reflog", "expire", "--all", "--expire=now"),
+    ]:
+        cmd(a, *args)
+        active, history = wt.scan_tasks(res)
+        assert not history and len(active) == 1 and active[0].id == first.id
+        assert (active[0].name, active[0].meta["pr"], active[0].base) == ("板筋任务", 25, base)
+    wt.register(["--register", str(a), "--outcome", "已放弃"])
+    cmd(dev, "worktree", "remove", str(a))
+    # Recreate the exact same path, branch and HEAD between two polls.
+    cmd(dev, "worktree", "add", str(a), "renamed")
+    active, history = wt.scan_tasks(res)
+    assert active[0].id != first.id and not active[0].meta
+    assert [(t.id, t.state) for t in history] == [(first.id, "已放弃")]
+    assert len(wt.records(dev)) == 2
+
+
+def test_upgrade_legacy_record_and_keep_manual_outcome(setup):
+    res, tree, dev, base = setup
+    a = tree("feature")
+    touch(a, "implemented\n")
+    commit(a)
+    t = wt.scan_tasks(res)[0][0]
+    old_id = wt.fingerprint([wt.task_id(dev, a, "feature"), t.birth, base])[:28]
+    old = wt.summary(t)
+    old.pop("instance")
+    with wt.closing(wt.connection()) as db, db:
+        db.execute(
+            "UPDATE tasks SET id=?,snapshot=?,metadata=? WHERE id=?",
+            (old_id, json.dumps(old), json.dumps({"title": "旧版任务"}), t.id),
+        )
+    cmd(a, "branch", "-m", "renamed")
+    t = wt.scan_tasks(res)[0][0]
+    assert t.id == old_id and t.name == "旧版任务" and t.instance
+    cmd(dev, "merge", "--ff-only", "renamed")
+    advance(res, dev)
+    t = wt.scan_tasks(res)[0][0]
+    assert t.remote["merged"]
+    wt.register(["--register", str(a), "--outcome", "已放弃"])
+    cmd(dev, "worktree", "remove", str(a))
+    archived = wt.scan_tasks(res)[1][0]
+    assert archived.state == "已放弃" and archived.issues
+    assert wt.records(dev)[old_id][0]["outcome"] == "已放弃"
+
+
+def test_mode_index_and_historical_sparse_diff(setup):
+    res, tree, dev, base = setup
+    a = tree("mode")
+    key = "skills/demo/app.py"
+    cmd(a, "update-index", "--chmod=+x", key)
+    t = wt.scan_tasks(res)[0][0]
+    assert t.dirty == 1 and t.staged[key] == "文件模式"
+    assert "100644 → 100755" in wt.text_diff(t, key, t.tracked, t.index)
+    cmd(a, "commit", "-m", "executable")
+    touch(a, "sparse change\n")
+    commit(a)
+    cmd(a, "sparse-checkout", "set", "skills/unrelated")
+    t = wt.scan_tasks(res)[0][0]
+    assert not (a / key).exists()
+    assert key in wt.commit_changes(t, t.commits[-1])[2]
+    text = wt.text_diff(t, key, *wt.diff_sources(t, "base"))
+    assert "+sparse change" in text and "100644 → 100755" in text
+
+
+def test_clean_conversion_preserves_bytes_and_rejects_stale_snapshot(setup):
+    from tree_conflicts import merge_bytes
+
+    res, tree, dev, base = setup
+    a = tree("windows")
+    key = "skills/demo/sample.ps1"
+    k2 = "skills/demo/raw.ps1"
+    (a / "skills/.gitattributes").write_bytes(b"*.ps1 text eol=crlf\nraw.ps1 -text\n")
+    for k in (key, k2):
+        (a / k).write_bytes(b"one\r\ntwo\r\n")
+    commit(a)
+    for k in (key, k2):
+        (a / k).write_bytes(b"three\r\ntwo\r\n")
+    t = wt.scan_tasks(res)[0][0]
+    assert merge_bytes(t, key) == b"three\ntwo\n"
+    assert merge_bytes(t, k2) == b"three\r\ntwo\r\n"
+    assert t.disk[key] == t.disk[k2]
+    cmd(a, "add", key)
+    t = wt.scan_tasks(res)[0][0]
+    (a / key).write_bytes(b"four\r\ntwo\r\n")
+    assert "+three" in wt.text_diff(t, key, t.tracked, t.index)
+    t = wt.scan_tasks(res)[0][0]
+    assert "+four" in wt.text_diff(t, key, t.index, t.disk)
+    (a / key).write_bytes(b"five\r\ntwo\r\n")
+    assert "刷新" in wt.text_diff(t, key, t.index, t.disk)
+
+
+def test_newly_available_ancestry_rechecked(setup, monkeypatch):
+    res, tree, dev, base = setup
+    a = tree("found")
+    touch(a, "implemented\n")
+    commit(a)
+    cmd(dev, "merge", "--no-ff", "-m", "merged", "found")
+    advance(res, dev)
+    original = wt.git
+
+    def missing(path, *args, **kw):
+        if "merge-base" in args and res.main["sha"] in args:
+            return None
+        return original(path, *args, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(wt, "git", missing)
+        assert not wt.scan_tasks(res)[0][0].remote["merged"]
+    task = wt.scan_tasks(res)[0][0]
+    assert task.remote["merged"] and task.commits[0]["merged"]
