@@ -641,3 +641,157 @@ def test_gui_pr_coverage_and_filters(app, setup, monkeypatch):
     QThreadPool.globalInstance().waitForDone(3000)
     app.processEvents()
     w.quitapp()
+
+
+@pytest.mark.parametrize("advance_main", [False, True])
+def test_refresh_keeps_pr_links_until_new_snapshot_arrives(app, setup, monkeypatch, advance_main):
+    from threading import Event
+
+    res, original, combined, _ = stacked(setup)
+    dev = setup[2]
+    res.pulls["items"][0].update(versions={})
+    res.pulls["checked"] = res.main["checked"]
+    w = Window(False)
+    w.cfg["roots"] = [str(r.root.parent) for r in res.repos]
+    w.cfg["notice"] = {}
+    w.auto = True
+    visible(w)
+    w.page(1)
+    page = w.board.pages[0]
+    page.filter.setCurrentIndex(4)
+    page.search.setText("#27")
+    waiting, release = Event(), Event()
+
+    def delayed(main):
+        waiting.set()
+        assert release.wait(30)
+        return dict(res.pulls, items=[], ref=main["sha"])
+
+    def idle():
+        return not w.busy and not w.board.running
+
+    monkeypatch.setattr(w.engine, "get_main", lambda roots: snapshot(dev, cmd(dev, "rev-parse", "main")))
+    monkeypatch.setattr(w.engine, "relations", lambda *args: {})
+    monkeypatch.setattr(w.engine, "get_pr", delayed)
+    monkeypatch.setattr("dashboard.save", lambda *args: None)
+    w.engine.main, w.engine.pulls = res.main, res.pulls
+    w.engine.error = w.engine.prerror = ""
+    try:
+        w.local(False)
+        wait_for(idle, 15000)
+        assert page.metrics[2].text() == "1" and page.table.topLevelItemCount() == 2
+        if advance_main:
+            touch(dev, "new main\n")
+            commit(dev)
+            w.last_remote = -1e9
+            w.poll()
+        else:
+            w.refreshbtn.click()
+        wait_for(lambda: waiting.is_set() and idle(), 15000)
+        touch(combined, "local change during refresh\n")
+        w.poll()
+        wait_for(idle, 15000)
+        assert w.net and page.metrics[1].text() == "1"
+        assert page.metrics[2].text() == "1" and page.table.topLevelItemCount() == 2
+        assert {page.table.topLevelItem(i).text(3) for i in range(2)} == {"PR  #27", "随 PR #27 待合并"}
+        assert next(t for t in w.board.tasks if t.path == original).state == "已被其他任务包含"
+        assert "上次" in page.status.text() and w.res.main["sha"] == res.main["sha"]
+        release.set()
+        wait_for(lambda: not w.net and idle(), 15000)
+        assert page.metrics[2].text() == "0" and page.table.topLevelItemCount() == 0
+        assert (w.board.res.main["sha"] != res.main["sha"]) == advance_main
+        assert not w.board.res.prerror and not w.board.error
+    finally:
+        release.set()
+        wait_for(lambda: not w.net and idle(), 15000)
+        w.quitapp()
+
+
+def test_cached_links_are_only_a_preview_until_verification(app, setup, monkeypatch):
+    from threading import Event
+
+    res, _, _, _ = stacked(setup)
+    res.pulls["items"][0].update(versions={})
+    res.pulls["checked"] = res.main["checked"]
+    upstream.save("main.json", res.main)
+    upstream.save("prs.json", res.pulls)
+    ready, release = Event(), Event()
+
+    def offline(main):
+        ready.set()
+        assert release.wait(30)
+        raise upstream.Unavailable("offline")
+
+    w = Window(False)
+    w.auto = True
+    w.cfg.update(roots=[str(r.root.parent) for r in res.repos], notice={})
+    visible(w)
+    w.page(1)
+    page = w.board.pages[0]
+    monkeypatch.setattr(w.engine, "get_main", lambda roots: res.main)
+    monkeypatch.setattr(w.engine, "relations", lambda *args: {})
+    monkeypatch.setattr(w.engine, "get_pr", offline)
+    monkeypatch.setattr("dashboard.save", lambda *args: None)
+
+    def idle():
+        return not w.busy and not w.board.running
+
+    try:
+        w.start()
+        wait_for(lambda: ready.is_set() and idle(), 15000)
+        page.search.setText("#27")
+        assert page.table.topLevelItemCount() == 2
+        assert "上次随 PR #27" in {page.table.topLevelItem(i).text(3) for i in range(2)}
+        assert "缓存" in page.status.text() and page.metrics[2].text() == "1"
+        release.set()
+        wait_for(lambda: not w.net and idle(), 15000)
+        assert "待核实" in w.connection.text() and "缓存" in page.status.text()
+        assert page.table.topLevelItemCount() == 2
+        for t in w.board.tasks:
+            assert not t.open_prs and not t.remote.get("verified")
+            assert not t.remote.get("merged") and t.remote["pushed"] == "待核实"
+        for meta, saved, _ in wt.records(setup[2]).values():
+            assert "pr" not in meta and "pr" not in saved["remote"] and "cached_prs" not in saved
+        # Mismatched cache must not carry a PR to the wrong main.
+        w.engine.pulls = dict(res.pulls, ref="0" * 40)
+        w.poll()
+        wait_for(idle, 15000)
+        assert page.metrics[2].text() == "—" and page.table.topLevelItemCount() == 0
+        # A successful manual refresh restores verified links.
+        monkeypatch.setattr(w.engine, "get_pr", lambda main: res.pulls)
+        w.refresh(True)
+        wait_for(lambda: not w.net and idle(), 15000)
+        assert page.metrics[2].text() == "1" and page.table.topLevelItemCount() == 2
+        assert all(t.open_prs for t in w.board.tasks)
+        assert "缓存" not in page.status.text()
+    finally:
+        release.set()
+        wait_for(lambda: not w.net and idle(), 15000)
+        w.quitapp()
+
+
+def test_superseded_worktree_scan_cannot_replace_fresh_pr_results(app, setup, monkeypatch):
+    from dataclasses import replace
+
+    res, _, _, _ = stacked(setup)
+    older = replace(res, pulls=dict(res.pulls, items=[]))
+    w = Window(False)
+    visible(w)
+    w.update_data(res)
+    w.board.apply(res, *wt.scan_tasks(res))
+    page = w.board.pages[0]
+    pending = []
+    monkeypatch.setattr("workspace_ui.async_do", lambda owner, work, done: pending.append((work, done)))
+    w.update_data(older)
+    w.board.request()
+    work, done = pending.pop()
+    previous = work()
+    w.update_data(res)
+    w.board.request()
+    done(previous, None)
+    assert w.board.running and page.metrics[2].text() == "1"
+    work, done = pending.pop()
+    done(work(), None)
+    assert not w.board.running and not pending
+    assert page.metrics[2].text() == "1" and w.board.res is res
+    w.quitapp()

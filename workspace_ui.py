@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from dialogs import DiffColors, async_do, editor, openurl, when
+from engine import remote_snapshot
 from style import (
     AMBER,
     BLUE,
@@ -53,11 +54,13 @@ from upstream import CREATE, load, project_url, save
 from versions import label as skill_title
 from worktrees import (
     annotate,
+    cached_pulls,
     commit_changes,
     diff_sources,
     file_changes,
     scan_tasks,
     text_diff,
+    verified_pulls,
 )
 
 
@@ -107,12 +110,15 @@ def name_pr(t):
 
 def pr_links(t):
     nums = [name_pr(t), t.meta.get("pr"), t.remote.get("pr", {}).get("num")]
-    return list(dict.fromkeys(n for n in nums + [p["num"] for p in t.related] if n))
+    return list(dict.fromkeys(n for n in nums + [p["num"] for p in t.related or t.cached_prs] if n))
 
 
 def pr_label(t):
     pr = t.display_pr
     num = name_pr(t)
+    if t.cached_prs:
+        via = "随" if pr.get("full") else "部分随" if "full" in pr else ""
+        return f"上次{via} PR #{num}"
     if not num:
         return (
             "未关联 PR"
@@ -135,6 +141,9 @@ def pr_label(t):
 
 def relation_lines(t):
     lines = []
+    if t.cached_prs:
+        nums = "、".join(f"#{p['num']}" for p in t.cached_prs)
+        lines.append(f"上次关联 PR {nums}，仅供参考，当前状态待核实。")
     for pr in t.related:
         reason = (
             "包含本树 HEAD " + t.head[:8]
@@ -220,7 +229,9 @@ class TaskPainter(QStyledItemDelegate):
             if num:
                 line(19, pr_label(t), VIOLET, True, 13 if t.related else 14)
                 note = pr_note(pr) or "待核实"
-                if len(t.open_prs) > 1:
+                if t.cached_prs:
+                    note = "缓存 · 待核实"
+                elif len(t.open_prs) > 1:
                     note = f"涉及 {len(t.open_prs)} 个开放 PR"
                 elif pr.get("full") is False:
                     note = "最新提交" + t.remote.get("pushed", "待核实")
@@ -303,7 +314,10 @@ class TaskPage(QWidget):
             pic.setPixmap(icon(sym, color).pixmap(21, 21))
             num = label("—", 25, color, True)
             self.metrics.append(num)
-            put(row, pic, label(title, 13, SUB, True), None, num)
+            caption = label(title, 13, SUB, True)
+            if title == "关联开放 PR":
+                self.pr_caption = caption
+            put(row, pic, caption, None, num)
             band.addWidget(card, 1)
         box.addLayout(band)
         panel = frame()
@@ -445,7 +459,7 @@ class TaskPage(QWidget):
                     t.dirty,
                     t.own,
                     t.remote.get("pushed") == "未推送" and t.commits,
-                    bool(t.open_prs),
+                    bool(t.open_prs or t.cached_prs),
                     t.level,
                     t.level == 4,
                     star,
@@ -460,7 +474,7 @@ class TaskPage(QWidget):
             nums.extend(
                 [
                     sum(bool(t.dirty) for t in all_tasks),
-                    len({p["num"] for t in all_tasks for p in t.open_prs}),
+                    len({p["num"] for t in all_tasks for p in t.open_prs or t.cached_prs}),
                     sum(x["level"] == 4 for t in all_tasks for x in t.comparisons) // 2,
                 ]
             )
@@ -471,7 +485,11 @@ class TaskPage(QWidget):
                 self.metrics[-1].setToolTip(f"另有 {pending} 组待复核")
             else:
                 self.metrics[-1].setToolTip("")
-            if self.board.res and (self.board.res.error or self.board.res.prerror):
+            res = self.board.res
+            preview = res and cached_pulls(res)
+            self.pr_caption.setText("上次关联开放 PR" if preview else "关联开放 PR")
+            self.filter.setItemText(4, "上次开放 PR" if preview else "开放 PR")
+            if not res or not (verified_pulls(res) or preview):
                 nums[2] = "—"
         for num, total in zip(self.metrics, nums):
             num.setText(str(total))
@@ -515,16 +533,23 @@ class TaskPage(QWidget):
                 else "未提交按文件去重，含暂存、未暂存和未跟踪"
             )
         )
+        self.update_status()
+
+    def update_status(self):
+        res = self.board.res
+        prefix = ""
+        if res and cached_pulls(res):
+            prefix = "PR 待核实，显示缓存 " + date(res.pulls["checked"]) + "    ·    "
+        elif res and not verified_pulls(res):
+            prefix = "GitHub 待核实    ·    "
+        elif res and self.board.window.net:
+            prefix = "核对中，显示上次 PR 结果 " + when(res.pulls.get("checked")) + "    ·    "
         self.status.setText(
             self.board.error
             or (
                 "历史仅限本机已观察或登记的任务"
                 if self.history
-                else (
-                    "GitHub 待核实    ·    "
-                    if self.board.res and (self.board.res.error or self.board.res.prerror)
-                    else ""
-                )
+                else prefix
                 + "只读检查    ·    文件停止变化 60 秒后复核冲突    ·    上次扫描 "
                 + when(self.board.at)
             )
@@ -567,8 +592,15 @@ class Board:
             self.pages[0].check.setText("立即检查冲突")
             if self.window.quitting:
                 return
-            if self.window.res and self.window.res.repos[0].root == res.repos[0].root:
+            latest = self.window.res
+            if (
+                latest
+                and [r.root for r in latest.repos] == [r.root for r in res.repos]
+                and remote_snapshot(latest) == remote_snapshot(res)
+            ):
                 self.apply(res, *(value or ([], [])), error or "")
+            elif latest:
+                self.pending = bool(self.pending or force)
             if self.pending is not None:
                 retry = self.pending
                 self.pending = None
@@ -901,8 +933,8 @@ class TaskDialog(QDialog):
             ),
             (
                 "GitHub",
-                pr_label(t) if t.related else t.remote.get("pushed", "待核实"),
-                pr_note(t.display_pr) or t.behind,
+                pr_label(t) if t.related or t.cached_prs else t.remote.get("pushed", "待核实"),
+                "缓存 · 待核实" if t.cached_prs else pr_note(t.display_pr) or t.behind,
                 VIOLET,
             ),
         ]:

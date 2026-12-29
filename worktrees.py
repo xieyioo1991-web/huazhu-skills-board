@@ -210,6 +210,7 @@ class Task:
     remote: dict = field(default_factory=dict)
     # Rebuild indirect links from the current PR snapshot, never from registration or history.
     related: list = field(default_factory=list)
+    cached_prs: list = field(default_factory=list)  # Display only, never in summary() or open_prs.
     behind: str = "待核实"
     locked: bool = False
     archived: bool = False
@@ -256,7 +257,7 @@ class Task:
 
     @property
     def display_pr(self):
-        opened = self.open_prs
+        opened = self.open_prs or self.cached_prs
         return opened[0] if opened else self.remote.get("pr", {})
 
     @property
@@ -698,14 +699,29 @@ def ancestor(path, h, tip):
     return m == h if m else None
 
 
-def verified_pulls(res):
+def matching_pulls(res):
     tip = (res.main or {}).get("sha")
-    return bool(tip and not res.error and not res.prerror and (res.pulls or {}).get("ref") == tip)
+    return bool(tip and (res.pulls or {}).get("ref") == tip)
+
+
+def verified_pulls(res):
+    return matching_pulls(res) and not res.error and not res.prerror
+
+
+def cached_pulls(res):
+    """A matching offline snapshot can supply hints, never publication evidence."""
+    return bool(
+        (res.error or res.prerror)
+        and matching_pulls(res)
+        and isinstance(res.pulls.get("checked"), (int, float))
+        and 0 < res.pulls["checked"] <= time.time()
+        and isinstance(res.pulls.get("items"), list)
+    )
 
 
 def pr_memberships(root, res):
     """One set per open PR per scan. Exclude shared main history, including merged parents."""
-    if not verified_pulls(res):
+    if not (verified_pulls(res) or cached_pulls(res)):
         return {}
     tip = res.main["sha"]
     members = {}
@@ -761,7 +777,8 @@ def publication(t, res, members=None):
             if anchor and contains(t.path, anchor, t.head):
                 gap = main.get("lineage", [tip]).index(anchor)
                 t.behind = f"主干新增 {gap} 次 · 领先待核实"
-    opened = pulls.get("items", []) if ok else []
+    preview = cached_pulls(res)
+    opened = pulls.get("items", []) if ok or preview else []
     prs = opened + (pulls.get("closed", []) if ok else [])
 
     def match(p):
@@ -775,10 +792,8 @@ def publication(t, res, members=None):
         (p for p in prs if match(p)), {}
     )
     pr = pr_summary(pr)
-    if pr:
-        t.remote["pr"] = pr
     own = {c["sha"] for c in t.commits if c["kind"] == "本树提交"}
-    t.related = []
+    related = []
     pending = False
     for p in opened:
         if not own or p.get("state") != "open" or not p.get("branch") or p["num"] == pr.get("num"):
@@ -789,9 +804,15 @@ def publication(t, res, members=None):
             continue
         hits = own & ids
         if hits:
-            t.related.append(dict(pr_summary(p), full=t.head in ids, matched=len(hits)))
-    t.related.sort(key=lambda p: (not p["full"], p["num"]))
-    t.remote["coverage_pending"] = pending
+            related.append(dict(pr_summary(p), full=t.head in ids, matched=len(hits)))
+    related.sort(key=lambda p: (not p["full"], p["num"]))
+    t.cached_prs = ([pr] if pr else []) + related if preview else []
+    t.related = related if ok else []
+    if not ok:
+        pr = {}
+    if pr:
+        t.remote["pr"] = pr
+    t.remote["coverage_pending"] = ok and pending
     branches = pulls.get("branches") if ok else None
     deployed = {r.key: r.sides[1] for r in res.rows}
 

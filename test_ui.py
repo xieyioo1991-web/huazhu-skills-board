@@ -134,14 +134,15 @@ def test_update_concurrent(app, pair, monkeypatch):
         return dict(m, title=f"Snapshot {len(calls)}")
 
     monkeypatch.setattr(win.engine, "get_main", get_main)
-    monkeypatch.setattr(win.engine, "get_pr", lambda main: {"items": []})
+    monkeypatch.setattr(win.engine, "get_pr", lambda main: {"items": [], "ref": main["sha"]})
     monkeypatch.setattr(win.engine, "relations", lambda *x: {})
     monkeypatch.setattr("dashboard.save", lambda *args: None)
     win.refresh(True, True)
     win.refresh(True)
     wait_for(lambda: not win.busy and not win.net and win.ready)
     assert len(calls) == 2 and win.res.main["title"] == "Snapshot 2"
-    assert win.res and not win.res.error and win.res.rows[0].sides[0].mode == "ok"
+    assert win.res and not win.res.error and not win.res.prerror
+    assert win.res.rows[0].sides[0].mode == "ok"
     assert not win.busy and win.refreshbtn.isEnabled()
     win.close()
 
