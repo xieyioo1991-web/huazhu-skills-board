@@ -410,3 +410,234 @@ def test_newly_available_ancestry_rechecked(setup, monkeypatch):
         assert not wt.scan_tasks(res)[0][0].remote["merged"]
     task = wt.scan_tasks(res)[0][0]
     assert task.remote["merged"] and task.commits[0]["merged"]
+
+
+def opened(n, path, **extra):
+    return (
+        dict(
+            num=n,
+            branch=path.name,
+            sha=cmd(path, "rev-parse", "HEAD"),
+            state="open",
+            checks="通过",
+            conflict="无冲突",
+            title=f"Task {n}",
+        )
+        | extra
+    )
+
+
+def by_branch(res):
+    return {t.branch: t for t in wt.scan_tasks(res)[0]}
+
+
+def stacked(setup):
+    res, tree, dev, base = setup
+    a, b = tree("original"), tree("combined")
+    touch(a, "original\n")
+    first = commit(a)
+    (a / "skills/demo/from-a").write_bytes(b"other")
+    commit(a)
+    (dev / "skills/demo/main-only").write_bytes(b"main")
+    commit(dev)
+    advance(res, dev)
+    cmd(a, "merge", "--no-ff", "-m", "sync", "main")
+    cmd(b, "merge", "--ff-only", "original")
+    touch(b, "combined\n")
+    commit(b)
+    res.pulls.update(items=[opened(27, b)])
+    return res, a, b, first
+
+
+def test_carried_by_pr_uses_all_parents_and_excludes_main(setup):
+    res, a, b, first = stacked(setup)
+    tasks = by_branch(res)
+    original, combined = tasks["original"], tasks["combined"]
+    assert original.state == "已被其他任务包含"
+    assert not original.remote.get("pr") and not original.meta.get("pr")
+    assert original.remote["pushed"] == "已推送" and not original.remote["merged"]
+    assert original.own == 2
+    assert combined.state == "PR 待合并" and combined.remote["prnum"] == 27
+    covered = {c["sha"] for c in original.commits if c.get("prnum") == 27}
+    assert len(covered) == 3 and first in covered and original.head in covered
+    assert res.main["sha"] not in covered
+    assert all(c["pushed"] == "已推送" for c in original.commits)
+    touch(a, "new change\n")
+    dirty = by_branch(res)["original"]
+    assert dirty.state == "有未提交修改" and dirty.dirty == 1
+    commit(a)
+    later = by_branch(res)["original"]
+    assert later.state == "部分提交已被包含" and later.remote["pushed"] == "未推送"
+    assert later.commits[0]["prnum"] is None and later.commits[1]["prnum"] == 27
+    assert not wt.records(setup[2])[later.id][0].get("pr")
+
+
+def test_same_version_and_shared_history_are_not_coverage(setup):
+    res, tree, dev, base = setup
+    a, b, c = tree("original"), tree("other"), tree("imported")
+    touch(a, "same\n")
+    h = commit(a)
+    touch(b, "same\n")
+    cmd(b, "commit", "-am", "different commit")
+    cmd(c, "merge", "--ff-only", h)
+    res.pulls.update(items=[opened(8, b)])
+    t = by_branch(res)["original"]
+    assert not t.related and t.state == "已提交 · 未推送"
+    cmd(b, "merge", "--no-ff", "-m", "include as second parent", h)
+    res.pulls.update(items=[opened(8, b)])
+    ts = by_branch(res)
+    assert ts["original"].state == "已被其他任务包含"
+    assert not ts["imported"].related and ts["imported"].state == "仅引入提交"
+    cmd(dev, "merge", "--ff-only", h)
+    advance(res, dev)
+    assert not by_branch(res)["original"].related
+
+
+def test_direct_priority_multiple_prs_and_invalidated_snapshots(setup):
+    res, a, b, first = stacked(setup)
+    carrier = opened(27, b)
+    same_tip = opened(12, a, branch="another")
+    res.pulls["items"] = [carrier, same_tip]
+    t = by_branch(res)["original"]
+    assert t.state == "已被其他任务包含" and {p["num"] for p in t.related} == {12, 27}
+    res.pulls["items"].append(opened(99, a))
+    t = by_branch(res)["original"]
+    assert t.state == "PR 待合并" and t.remote["prnum"] == 99
+    assert t.commits[0]["prnum"] == 99
+    res.pulls["items"] = [carrier]
+    for field, value in [("prerror", "offline"), ("error", "offline")]:
+        setattr(res, field, value)
+        t = by_branch(res)["original"]
+        assert not t.related and t.remote["pushed"] == "待核实"
+        setattr(res, field, "")
+    res.pulls["ref"] = "0" * 40
+    assert not by_branch(res)["original"].related
+    res.pulls["ref"] = res.main["sha"]
+    assert by_branch(res)["original"].related
+    res.pulls.update(items=[], closed=[carrier | {"state": "closed"}])
+    t = by_branch(res)["original"]
+    assert not t.related and not t.remote.get("pr") and not t.remote["merged"]
+
+
+def test_remote_proof_cache_and_unknown_objects(setup, monkeypatch):
+    res, tree, dev, base = setup
+    a = tree("local")
+    touch(a, "local content\n")
+    local = commit(a)
+    tip = "a" * 40
+    gh = upstream.GitHub.__new__(upstream.GitHub)
+    item = dict(
+        number=28,
+        state="open",
+        title="other task",
+        commits=2,
+        head=dict(sha=tip, ref="upstream", repo=dict(full_name="example/demo")),
+        base=dict(sha=base, ref="main"),
+        changed_files=0,
+    )
+    monkeypatch.setattr(upstream, "project_id", lambda name: name)
+    monkeypatch.setattr(gh, "checks", lambda h: "通过")
+    monkeypatch.setattr(gh, "api", lambda path: item)
+    calls = []
+
+    def paged(path):
+        calls.append(path)
+        return [dict(sha=local), dict(sha=tip)]
+
+    monkeypatch.setattr(gh, "paged", paged)
+    old = dict(sha=tip, versions={}, complete=True)
+    pr = gh.pr(item, res.main, old)
+    assert calls == ["pulls/28/commits"]
+    assert gh.pr(item, res.main, pr) == pr and len(calls) == 1
+    res.pulls.update(items=[pr])
+    t = by_branch(res)["local"]
+    assert t.state == "已被其他任务包含" and t.commits[0]["prnum"] == 28
+    assert "commit_shas" not in t.display_pr
+    for invalid in ({"commit_base": local}, {"sha": "b" * 40}, {"commit_shas": []}):
+        res.pulls.update(items=[pr | invalid])
+        t = by_branch(res)["local"]
+        assert not t.related and t.remote["pushed"] == "待核实"
+
+    def offline(path):
+        raise upstream.Unavailable("offline")
+
+    monkeypatch.setattr(gh, "paged", offline)
+    assert not gh.pr(item, res.main, old)["commit_shas"]
+    monkeypatch.setattr(gh, "paged", lambda path: [{"sha": local}])
+    assert not gh.pr(item, res.main, old)["commit_shas"]
+    monkeypatch.setattr(gh, "paged", lambda path: [{"sha": local}, {"sha": "b" * 40}])
+    assert not gh.pr(item, res.main, old)["commit_shas"]
+    res.pulls.update(items=[pr | {"branch": ""}])
+    assert not by_branch(res)["local"].related
+    res.pulls.update(items=[pr])
+    assert by_branch(res)["local"].state == "已被其他任务包含"
+
+
+def test_carrier_replaced_and_removed_does_not_register_or_archive_as_merged(setup):
+    res, a, b, first = stacked(setup)
+    t = by_branch(res)["original"]
+    assert t.related and not t.remote.get("pr")
+    # The other branch still has a PR, but no longer contains this task.
+    prior = res.pulls["items"][0]
+    res.pulls.update(items=[prior | {"sha": res.main["sha"]}])
+    t = by_branch(res)["original"]
+    assert not t.related and t.remote["pushed"] == "未推送"
+    res.pulls.update(items=[prior])
+    assert by_branch(res)["original"].related
+    cmd(setup[2], "worktree", "remove", str(a))
+    history = wt.scan_tasks(res)[1]
+    assert len(history) == 1 and not history[0].related and not history[0].meta.get("pr")
+    assert history[0].state == "已移除 · 待核实"
+
+
+def test_gui_pr_coverage_and_filters(app, setup, monkeypatch):
+    from PySide6.QtWidgets import QPushButton, QPlainTextEdit
+    import workspace_ui as ui
+
+    res, a, b, first = stacked(setup)
+    tasks, history = wt.scan_tasks(res)
+    w = Window(False)
+    visible(w)
+    w.update_data(res)
+    w.board.apply(res, tasks, history)
+    w.page(1)
+    page = w.board.pages[0]
+    assert page.metrics[2].text() == "1"
+    page.search.setText("#27")
+    page.filter.setCurrentIndex(4)
+    assert page.table.topLevelItemCount() == 2
+    assert {page.table.topLevelItem(i).text(3) for i in range(2)} == {"PR  #27", "随 PR #27 待合并"}
+    page.filter.setCurrentIndex(3)
+    assert page.table.topLevelItemCount() == 0
+    page.filter.setCurrentIndex(0)
+    visited = []
+    monkeypatch.setattr(ui, "openurl", visited.append)
+    monkeypatch.setattr(ui, "project_url", lambda: "https://example.invalid/demo")
+    t = next(t for t in tasks if t.branch == "original")
+    d = TaskDialog(w.board, t)
+    visible(d)
+    next(b for b in d.findChildren(QPushButton) if b.text() == "随 PR #27 待合并").click()
+    assert visited == ["https://example.invalid/demo/pull/27"]
+    assert any(
+        t.head[:8] in text.toPlainText() and "combined" in text.toPlainText()
+        for text in d.findChildren(QPlainTextEdit)
+    )
+    d.tab(1)
+    assert sum("随 PR #27" in d.log.item(i).text() for i in range(d.log.count())) == 3
+    d.close()
+    res.pulls["items"].append(opened(31, a, branch="next", checks="失败"))
+    w.board.apply(res, *wt.scan_tasks(res))
+    assert page.metrics[2].text() == "2"
+    page.search.setText("#31")
+    assert page.table.topLevelItemCount() == 1
+    t = page.table.topLevelItem(0).data(0, Qt.UserRole)
+    d = TaskDialog(w.board, t)
+    visible(d)
+    menu = next(b.menu() for b in d.findChildren(QPushButton) if b.text().startswith("查看 PR"))
+    assert len(menu.actions()) == 2
+    menu.actions()[1].trigger()
+    assert visited[-1].endswith("/31")
+    d.close()
+    QThreadPool.globalInstance().waitForDone(3000)
+    app.processEvents()
+    w.quitapp()

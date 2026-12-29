@@ -193,6 +193,8 @@ class Monitor:
                     (res.main or {}).get("sha"),
                     a.remote.get("pr"),
                     b.remote.get("pr"),
+                    a.related,
+                    b.related,
                     a.issues,
                     b.issues,
                 ]

@@ -51,7 +51,7 @@ from upstream import project_url, project, save, load, HOME
 from dialogs import Settings, Detail, async_do, openurl, when, pulls_dialog, pr_title
 
 APP = "华筑 Skills 版本看板"
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 UNMANAGED_LABEL = "未受管"
 
 
@@ -1149,6 +1149,10 @@ def verify(app):
                 tree_audit=[
                     dict(
                         task=t.name,
+                        state=t.state,
+                        direct_pr=t.remote.get("pr", {}).get("num"),
+                        included_in=[p["num"] for p in t.related if p["full"]],
+                        partial_in=[p["num"] for p in t.related if not p["full"]],
                         own=t.own,
                         dirty=t.dirty,
                         issues=t.issues,
