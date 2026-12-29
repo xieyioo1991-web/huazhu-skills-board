@@ -132,7 +132,7 @@ class GitHub:
             headers={
                 "Authorization": "Bearer " + self.token,
                 "Accept": "application/vnd.github+json",
-                "User-Agent": "HuazhuSkillsBoard/1.0.3",
+                "User-Agent": "HuazhuSkillsBoard/1.1.1",
             },
         )
         for i in range(2):
@@ -329,6 +329,30 @@ class GitHub:
         except Exception:
             return "未知"
 
+    def pr_commits(self, meta, tip, prev):
+        """Read only GitHub's PR commits. Never send local object IDs."""
+        count = meta.get("commits")
+        head = meta["head"]["sha"]
+        base = meta.get("base") or {}
+        if base.get("ref") != "main" or base.get("sha") != tip or not count or count > 250:
+            return []
+        if prev and prev.get("sha") == head and prev.get("commit_base") == tip:
+            cached = prev.get("commit_shas", [])
+            if len(cached) == count and cached[-1] == head:
+                return cached
+        try:
+            ids = [c["sha"] for c in self.paged(f"pulls/{meta['number']}/commits")]
+            if (
+                len(ids) == count == len(set(ids))
+                and ids[-1] == head
+                and tip not in ids
+                and all(re.fullmatch("[0-9a-f]{40}", h) for h in ids)
+            ):
+                return ids
+        except (Unavailable, KeyError, TypeError):
+            pass  # The local commit graph may still prove membership.
+        return []
+
     def pr(self, item, main, prev):
         from versions import version, manifests
 
@@ -388,11 +412,17 @@ class GitHub:
                 except Exception:
                     versions[name] = "未知"
                     complete = False
+        branch = (
+            item["head"].get("ref", "")
+            if project_id((item["head"].get("repo") or {}).get("full_name", ""))
+            else ""
+        )
+        commits = self.pr_commits(meta, main["sha"], prev) if branch else []
         return dict(
             num=num,
-            branch=item["head"].get("ref", "")
-            if project_id((item["head"].get("repo") or {}).get("full_name", ""))
-            else "",
+            branch=branch,
+            commit_base=main["sha"],
+            commit_shas=commits,
             state="open",
             title=item["title"],
             sha=head,

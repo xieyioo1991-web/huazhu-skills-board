@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QSplitter,
     QStackedWidget,
@@ -29,6 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from dialogs import DiffColors, async_do, editor, openurl, when
+from engine import remote_snapshot
 from style import (
     AMBER,
     BLUE,
@@ -52,11 +54,13 @@ from upstream import CREATE, load, project_url, save
 from versions import label as skill_title
 from worktrees import (
     annotate,
+    cached_pulls,
     commit_changes,
     diff_sources,
     file_changes,
     scan_tasks,
     text_diff,
+    verified_pulls,
 )
 
 
@@ -101,7 +105,63 @@ def mainver(t, res):
 
 
 def name_pr(t):
-    return t.remote.get("pr", {}).get("num") or t.meta.get("pr")
+    return t.display_pr.get("num") or t.meta.get("pr")
+
+
+def pr_links(t):
+    nums = [name_pr(t), t.meta.get("pr"), t.remote.get("pr", {}).get("num")]
+    return list(dict.fromkeys(n for n in nums + [p["num"] for p in t.related or t.cached_prs] if n))
+
+
+def pr_label(t):
+    pr = t.display_pr
+    num = name_pr(t)
+    if t.cached_prs:
+        via = "随" if pr.get("full") else "部分随" if "full" in pr else ""
+        return f"上次{via} PR #{num}"
+    if not num:
+        return (
+            "未关联 PR"
+            if t.remote.get("verified") and not t.remote.get("coverage_pending")
+            else "PR 待核实"
+        )
+    if "full" not in pr:
+        return f"PR  #{num}"
+    if not pr["full"]:
+        return f"部分随 PR #{num}"
+    status = (
+        "需处理"
+        if pr.get("checks") == "失败" or pr.get("conflict") == "有冲突"
+        else "草稿"
+        if pr.get("draft")
+        else "待合并"
+    )
+    return f"随 PR #{num} {status}"
+
+
+def relation_lines(t):
+    lines = []
+    if t.cached_prs:
+        nums = "、".join(f"#{p['num']}" for p in t.cached_prs)
+        lines.append(f"上次关联 PR {nums}，仅供参考，当前状态待核实。")
+    for pr in t.related:
+        reason = (
+            "包含本树 HEAD " + t.head[:8]
+            if pr["full"]
+            else f"包含 {pr['matched']} 次本树提交，未包含当前 HEAD"
+        )
+        lines.append(f"随 PR #{pr['num']}    {pr['branch']}    {reason}    {pr_note(pr)}")
+    if t.remote.get("coverage_pending"):
+        lines.append("部分开放 PR 的提交范围待核实。")
+    return lines
+
+
+def commit_pr(c):
+    via = c.get("via", [])
+    num = c.get("prnum")
+    labels = [f"PR #{num}"] if num and num not in via else []
+    labels.extend(f"随 PR #{n}" for n in via)
+    return "、".join(labels) or "未证实进入 PR"
 
 
 class TaskPainter(QStyledItemDelegate):
@@ -164,13 +224,22 @@ class TaskPainter(QStyledItemDelegate):
                 AMBER if t.dirty or t.issues else SUB,
             )
         elif col == 3:
-            pr = t.remote.get("pr", {})
+            pr = t.display_pr
             num = name_pr(t)
             if num:
-                line(19, "PR  #" + str(num), VIOLET, True, 14)
-                line(47, pr_note(pr) or "待核实", RED if t.state == "PR 需处理" else SUB)
+                line(19, pr_label(t), VIOLET, True, 13 if t.related else 14)
+                note = pr_note(pr) or "待核实"
+                if t.cached_prs:
+                    note = "缓存 · 待核实"
+                elif len(t.open_prs) > 1:
+                    note = f"涉及 {len(t.open_prs)} 个开放 PR"
+                elif pr.get("full") is False:
+                    note = "最新提交" + t.remote.get("pushed", "待核实")
+                elif pr.get("full") and t.dirty:
+                    note = "未提交修改不在 PR 中"
+                line(47, note, RED if "需处理" in pr_label(t) or t.state == "PR 需处理" else SUB)
             else:
-                line(19, "未关联 PR" if t.remote.get("verified") else "PR 待核实", SUB, True)
+                line(19, pr_label(t), SUB, True)
                 line(47, t.remote.get("pushed", "待核实") if t.commits else "—")
         elif col == 4:
             if t.archived:
@@ -245,7 +314,10 @@ class TaskPage(QWidget):
             pic.setPixmap(icon(sym, color).pixmap(21, 21))
             num = label("—", 25, color, True)
             self.metrics.append(num)
-            put(row, pic, label(title, 13, SUB, True), None, num)
+            caption = label(title, 13, SUB, True)
+            if title == "关联开放 PR":
+                self.pr_caption = caption
+            put(row, pic, caption, None, num)
             band.addWidget(card, 1)
         box.addLayout(band)
         panel = frame()
@@ -361,7 +433,9 @@ class TaskPage(QWidget):
                         t.branch,
                         t.short,
                         str(t.path),
-                        "#" + str(name_pr(t)),
+                        t.state,
+                        pr_label(t),
+                        *(f"PR #{n}" for n in pr_links(t)),
                         versions(t),
                         *t.scope,
                         t.meta.get("note", ""),
@@ -385,7 +459,7 @@ class TaskPage(QWidget):
                     t.dirty,
                     t.own,
                     t.remote.get("pushed") == "未推送" and t.commits,
-                    t.remote.get("pr", {}).get("state") == "open",
+                    bool(t.open_prs or t.cached_prs),
                     t.level,
                     t.level == 4,
                     star,
@@ -400,9 +474,7 @@ class TaskPage(QWidget):
             nums.extend(
                 [
                     sum(bool(t.dirty) for t in all_tasks),
-                    len(
-                        {name_pr(t) for t in all_tasks if t.remote.get("pr", {}).get("state") == "open"}
-                    ),
+                    len({p["num"] for t in all_tasks for p in t.open_prs or t.cached_prs}),
                     sum(x["level"] == 4 for t in all_tasks for x in t.comparisons) // 2,
                 ]
             )
@@ -413,7 +485,11 @@ class TaskPage(QWidget):
                 self.metrics[-1].setToolTip(f"另有 {pending} 组待复核")
             else:
                 self.metrics[-1].setToolTip("")
-            if self.board.res and (self.board.res.error or self.board.res.prerror):
+            res = self.board.res
+            preview = res and cached_pulls(res)
+            self.pr_caption.setText("上次关联开放 PR" if preview else "关联开放 PR")
+            self.filter.setItemText(4, "上次开放 PR" if preview else "开放 PR")
+            if not res or not (verified_pulls(res) or preview):
                 nums[2] = "—"
         for num, total in zip(self.metrics, nums):
             num.setText(str(total))
@@ -438,7 +514,10 @@ class TaskPage(QWidget):
             item.setToolTip(0, t.name + "\n" + str(t.path) + "\n名称来源 · " + t.source)
             item.setToolTip(1, versions(t) + "\n" + mainver(t, self.board.res))
             item.setToolTip(2, "\n".join(t.issues) or "点击查看文件和提交")
-            item.setToolTip(3, t.remote.get("pr", {}).get("title", ""))
+            item.setText(3, pr_label(t))
+            item.setToolTip(
+                3, "\n".join([pr_label(t), t.display_pr.get("title", ""), *relation_lines(t)])
+            )
             item.setToolTip(
                 4,
                 "\n".join(x["title"] + " · " + (x["note"] or LEVEL[x["level"]]) for x in t.comparisons),
@@ -454,16 +533,23 @@ class TaskPage(QWidget):
                 else "未提交按文件去重，含暂存、未暂存和未跟踪"
             )
         )
+        self.update_status()
+
+    def update_status(self):
+        res = self.board.res
+        prefix = ""
+        if res and cached_pulls(res):
+            prefix = "PR 待核实，显示缓存 " + date(res.pulls["checked"]) + "    ·    "
+        elif res and not verified_pulls(res):
+            prefix = "GitHub 待核实    ·    "
+        elif res and self.board.window.net:
+            prefix = "核对中，显示上次 PR 结果 " + when(res.pulls.get("checked")) + "    ·    "
         self.status.setText(
             self.board.error
             or (
                 "历史仅限本机已观察或登记的任务"
                 if self.history
-                else (
-                    "GitHub 待核实    ·    "
-                    if self.board.res and (self.board.res.error or self.board.res.prerror)
-                    else ""
-                )
+                else prefix
                 + "只读检查    ·    文件停止变化 60 秒后复核冲突    ·    上次扫描 "
                 + when(self.board.at)
             )
@@ -506,8 +592,15 @@ class Board:
             self.pages[0].check.setText("立即检查冲突")
             if self.window.quitting:
                 return
-            if self.window.res and self.window.res.repos[0].root == res.repos[0].root:
+            latest = self.window.res
+            if (
+                latest
+                and [r.root for r in latest.repos] == [r.root for r in res.repos]
+                and remote_snapshot(latest) == remote_snapshot(res)
+            ):
                 self.apply(res, *(value or ([], [])), error or "")
+            elif latest:
+                self.pending = bool(self.pending or force)
             if self.pending is not None:
                 retry = self.pending
                 self.pending = None
@@ -705,15 +798,21 @@ class TaskDialog(QDialog):
         put(self.links, self.title, None, self.star)
         if not t.archived:
             put(self.links, btn("打开目录", lambda: openurl(t.path), "folder"))
-        if name_pr(t):
-            put(
-                self.links,
-                btn(
-                    "PR  #" + str(name_pr(t)),
-                    lambda: openurl(project_url() + "/pull/" + str(name_pr(t))),
-                    "external",
-                ),
-            )
+        nums = pr_links(t)
+        if nums:
+
+            def visit(n):
+                openurl(project_url() + "/pull/" + str(n))
+
+            if len(nums) == 1:
+                link = btn(pr_label(t), lambda: visit(nums[0]), "external")
+            else:
+                link = btn(f"查看 PR（{len(nums)}）", None, "external")
+                menu = QMenu(link)
+                for n in nums:
+                    menu.addAction(f"PR #{n}", lambda checked=False, n=n: visit(n))
+                link.setMenu(menu)
+            put(self.links, link)
         box.addLayout(self.links)
         self.line = label("", 13, SUB)
         self.headline()
@@ -791,7 +890,8 @@ class TaskDialog(QDialog):
         t = self.t
         self.copy(
             f"请只读核查华筑技能任务「{t.name}」。工作树路径 {t.path}，分支 {t.branch}，创建基线 {t.base or '待核实'}，最近记录 HEAD {t.head}。"
-            f"当前看板记录 {t.state}，关联 PR {name_pr(t) or '待核实'}。请核实本树提交、引入提交、未提交和冲突风险，给出下一步建议。不要更改文件、提交、推送或合并。"
+            f"当前看板记录 {t.state}，{pr_label(t)}。{'。'.join(relation_lines(t))}\n"
+            "请核实本树提交、引入提交、未提交和冲突风险，给出下一步建议。不要更改文件、提交、推送或合并。"
         )
 
     def pin(self):
@@ -831,7 +931,12 @@ class TaskDialog(QDialog):
                 else "已归档",
                 AMBER,
             ),
-            ("GitHub", t.remote.get("pushed", "待核实"), pr_note(pr) or t.behind, VIOLET),
+            (
+                "GitHub",
+                pr_label(t) if t.related or t.cached_prs else t.remote.get("pushed", "待核实"),
+                "缓存 · 待核实" if t.cached_prs else pr_note(t.display_pr) or t.behind,
+                VIOLET,
+            ),
         ]:
             card = frame()
             put(
@@ -879,9 +984,15 @@ class TaskDialog(QDialog):
             + date(t.updated),
             "创建基线    " + (t.base or "待核实") + "  " + t.base_source,
             "当前 HEAD   " + t.head + "   " + t.behind,
-            "关联 PR     "
-            + (f"#{name_pr(t)}  " + pr.get("title", "待核实") if name_pr(t) else "未关联"),
         ]
+        direct = pr.get("num") or t.meta.get("pr")
+        if direct:
+            lines += [f"直接关联    PR #{direct}  " + pr.get("title", "待核实")]
+        elif not t.related:
+            lines += ["关联 PR     " + pr_label(t)]
+        lines += relation_lines(t)
+        if t.related:
+            lines += ["按提交记录核对包含关系。后续提交可能再次改动文件，合并前请核对最终差异。"]
         if pr.get("versions"):
             lines += [
                 "PR 版本     " + "、".join(skill_title(k) + " " + v for k, v in pr["versions"].items())
@@ -895,7 +1006,7 @@ class TaskDialog(QDialog):
                     or "待核实"
                 ),
             ]
-        if pr.get("state") == "open" and t.dirty:
+        if t.open_prs and t.dirty:
             lines += ["注意        未提交的文件尚未进入 PR。"]
         if not t.archived:
             lines += [
@@ -973,7 +1084,7 @@ class TaskDialog(QDialog):
                 s += "\n              " + "    ·    ".join(
                     (
                         c["pushed"],
-                        "PR #" + str(c["prnum"]) if c.get("prnum") else "未证实进入 PR",
+                        commit_pr(c),
                         c["main"],
                         c["run"],
                     )
@@ -998,7 +1109,7 @@ class TaskDialog(QDialog):
             msg = "    /    ".join(
                 [
                     c.get("pushed", "待核实"),
-                    "PR #" + str(c["prnum"]) if c.get("prnum") else "未证实进入 PR",
+                    commit_pr(c),
                     c.get("main", "待核实"),
                     c.get("run", "待核实"),
                 ]

@@ -208,6 +208,9 @@ class Task:
     issues: list = field(default_factory=list)
     comparisons: list = field(default_factory=list)
     remote: dict = field(default_factory=dict)
+    # Rebuild indirect links from the current PR snapshot, never from registration or history.
+    related: list = field(default_factory=list)
+    cached_prs: list = field(default_factory=list)  # Display only, never in summary() or open_prs.
     behind: str = "待核实"
     locked: bool = False
     archived: bool = False
@@ -248,6 +251,16 @@ class Task:
         return sum(c["kind"] == "本树提交" for c in self.commits)
 
     @property
+    def open_prs(self):
+        direct = self.remote.get("pr", {})
+        return ([direct] if direct.get("state") == "open" else []) + self.related
+
+    @property
+    def display_pr(self):
+        opened = self.open_prs or self.cached_prs
+        return opened[0] if opened else self.remote.get("pr", {})
+
+    @property
     def task_evidence(self):
         """An imported HEAD can be in main even though this task has never been published."""
         pr = self.remote.get("pr", {})
@@ -279,6 +292,10 @@ class Task:
             if not self.remote.get("prnum"):
                 return "PR 与本树有差异"
             return "PR 待合并"
+        if self.related:
+            if self.dirty:
+                return "有未提交修改"
+            return "已被其他任务包含" if self.related[0]["full"] else "部分提交已被包含"
         if pr.get("merged") and self.task_evidence:
             return "PR 已合并 · 本树待核实"
         if pr.get("state") == "closed":
@@ -682,13 +699,72 @@ def ancestor(path, h, tip):
     return m == h if m else None
 
 
-def publication(t, res):
+def matching_pulls(res):
+    tip = (res.main or {}).get("sha")
+    return bool(tip and (res.pulls or {}).get("ref") == tip)
+
+
+def verified_pulls(res):
+    return matching_pulls(res) and not res.error and not res.prerror
+
+
+def cached_pulls(res):
+    """A matching offline snapshot can supply hints, never publication evidence."""
+    return bool(
+        (res.error or res.prerror)
+        and matching_pulls(res)
+        and isinstance(res.pulls.get("checked"), (int, float))
+        and 0 < res.pulls["checked"] <= time.time()
+        and isinstance(res.pulls.get("items"), list)
+    )
+
+
+def pr_memberships(root, res):
+    """One set per open PR per scan. Exclude shared main history, including merged parents."""
+    if not (verified_pulls(res) or cached_pulls(res)):
+        return {}
+    tip = res.main["sha"]
+    members = {}
+    shallow = None
+    for pr in res.pulls.get("items", []):
+        head = pr.get("sha", "")
+        if pr.get("state") != "open" or not pr.get("branch") or not OID.fullmatch(head):
+            continue
+        commits = pr.get("commit_shas", [])
+        if (
+            pr.get("commit_base") == tip
+            and commits
+            and commits[-1] == head
+            and tip not in commits
+            and all(OID.fullmatch(s) for s in commits)
+        ):
+            members[pr["num"]] = set(commits)
+            continue
+        # Older caches have no commit list. A shallow boundary cannot exclude all shared history.
+        if shallow is None:
+            shallow = git(root, "rev-parse", "--is-shallow-repository") != "false"
+        if shallow or not OID.fullmatch(tip):
+            continue
+        raw = git(root, "--no-replace-objects", "rev-list", tip + ".." + head)
+        if raw is not None:
+            members[pr["num"]] = set(raw.splitlines())
+    return members
+
+
+def pr_summary(pr):
+    return {k: v for k, v in pr.items() if k not in ("commit_shas", "commit_base")}
+
+
+def publication(t, res, members=None):
     # Limit ancestry memoization to this snapshot. A fetch may make missing objects readable.
     contains = lru_cache(maxsize=4096)(ancestor)
     main = res.main or {}
     tip = main.get("sha") if not res.error else ""
     pulls = res.pulls or {}
-    ok = not res.prerror and not res.error and bool(tip) and pulls.get("ref") == tip
+    ok = verified_pulls(res)
+    if members is None:
+        members = pr_memberships(t.path, res)
+    t.remote = {}
     if tip:
         n = git(
             t.path, "--no-replace-objects", "rev-list", "--left-right", "--count", t.head + "..." + tip
@@ -701,10 +777,12 @@ def publication(t, res):
             if anchor and contains(t.path, anchor, t.head):
                 gap = main.get("lineage", [tip]).index(anchor)
                 t.behind = f"主干新增 {gap} 次 · 领先待核实"
-    prs = (pulls.get("items", []) + pulls.get("closed", [])) if ok else []
+    preview = cached_pulls(res)
+    opened = pulls.get("items", []) if ok or preview else []
+    prs = opened + (pulls.get("closed", []) if ok else [])
 
     def match(p):
-        return (t.own and p.get("sha") == t.head) or (
+        return (
             t.branch
             and p.get("branch") == t.branch
             and (p.get("state") == "open" or any(c["sha"] == p.get("sha") for c in t.commits))
@@ -713,13 +791,36 @@ def publication(t, res):
     pr = next((p for p in prs if t.meta.get("pr") == p["num"]), None) or next(
         (p for p in prs if match(p)), {}
     )
+    pr = pr_summary(pr)
+    own = {c["sha"] for c in t.commits if c["kind"] == "本树提交"}
+    related = []
+    pending = False
+    for p in opened:
+        if not own or p.get("state") != "open" or not p.get("branch") or p["num"] == pr.get("num"):
+            continue
+        ids = members.get(p["num"])
+        if ids is None:
+            pending = True
+            continue
+        hits = own & ids
+        if hits:
+            related.append(dict(pr_summary(p), full=t.head in ids, matched=len(hits)))
+    related.sort(key=lambda p: (not p["full"], p["num"]))
+    t.cached_prs = ([pr] if pr else []) + related if preview else []
+    t.related = related if ok else []
+    if not ok:
+        pr = {}
     if pr:
         t.remote["pr"] = pr
+    t.remote["coverage_pending"] = ok and pending
     branches = pulls.get("branches") if ok else None
     deployed = {r.key: r.sides[1] for r in res.rows}
 
     def status(h):
-        inpr = contains(t.path, h, pr.get("sha"))
+        inpr = (
+            h in members[pr["num"]] if pr.get("num") in members else contains(t.path, h, pr.get("sha"))
+        )
+        via = [p["num"] for p in t.related if h in members[p["num"]]]
         direct = bool(tip and h in main.get("lineage", [])) or contains(t.path, h, tip)
         merged = direct or (
             pr.get("merged")
@@ -731,13 +832,19 @@ def publication(t, res):
         )
         published = contains(t.path, h, branches.get(t.branch)) if branches else None
         pushed = "待核实"
-        if inpr or merged or published:
+        if inpr or merged or published or via:
             pushed = "已推送"
-        elif t.branch and branches is not None and (t.branch not in branches or published is False):
+        elif (
+            not pending
+            and t.branch
+            and branches is not None
+            and (t.branch not in branches or published is False)
+        ):
             pushed = "未推送"
         return dict(
             pushed=pushed,
             prnum=pr.get("num") if inpr else None,
+            via=via,
             merged=bool(merged),
             main="已入主干"
             if direct
@@ -754,6 +861,8 @@ def publication(t, res):
     t.remote["verified"] = ok
     for c in t.commits:
         c.update(status(c["sha"]))
+        if c["via"] and not c["prnum"]:
+            c["prnum"] = c["via"][0]
         c["run"] = "待核实"
         if c["kind"] == "合并":
             c["run"] = "合并记录"
@@ -777,7 +886,7 @@ def publication(t, res):
             c["run"] = "运行未检出"
 
 
-def inspect(root, info, saved, res):
+def inspect(root, info, saved, res, members=None):
     try:
         t = identity(root, info, saved)
         if t.issues:
@@ -785,7 +894,7 @@ def inspect(root, info, saved, res):
         t.updated = t._log[0][1] if t._log else t.birth
         read_commits(t, saved)
         inspect_files(t)
-        publication(t, res)
+        publication(t, res, members)
         detect_name(t)
     except (ValueError, OSError, RuntimeError) as exc:
         if "t" not in locals():
@@ -899,7 +1008,8 @@ def scan_tasks(res):
         raise ValueError("开发端是普通目录，无法列出 Git 工作树")
     listing = worklist(root)
     saved = records(root)
+    members = pr_memberships(root, res) if listing else {}
     with cf.ThreadPoolExecutor(4) as pool:
-        tasks = list(pool.map(lambda i: inspect(root, i, saved, res), listing))
+        tasks = list(pool.map(lambda i: inspect(root, i, saved, res, members), listing))
     hist = remember(root, tasks, saved, res)
     return sorted(tasks, key=lambda t: (not t.meta.get("star"), -t.updated, t.id)), hist

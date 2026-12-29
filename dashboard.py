@@ -44,14 +44,14 @@ from style import (
     mark,
     put,
 )
-from engine import Engine, defaults, events, fingerprint, Row
+from engine import Engine, defaults, events, fingerprint, remote_snapshot, Row
 from local import Side
 from workspace_ui import Board
 from upstream import project_url, project, save, load, HOME
 from dialogs import Settings, Detail, async_do, openurl, when, pulls_dialog, pr_title
 
 APP = "华筑 Skills 版本看板"
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 UNMANAGED_LABEL = "未受管"
 
 
@@ -766,6 +766,7 @@ class Window(QMainWindow):
             if changed:
                 self.res = None
                 self.grid.model().trees = {}
+                self.board.res = None
                 self.board.tasks = []
                 self.board.history = []
                 for page in self.board.pages:page.update_list()
@@ -798,6 +799,7 @@ class Window(QMainWindow):
         self.refreshbtn.setText("刷新中")
         self.refreshbtn.setEnabled(False)
         self.connection.setText("正在核对 GitHub…")
+        self.board.pages[0].update_status()
         roots = list(self.cfg["roots"])
 
         def finish():
@@ -806,7 +808,7 @@ class Window(QMainWindow):
             self.last_remote = time.monotonic()
             self.refreshbtn.setEnabled(True)
             self.refreshbtn.setText("刷新")
-            self.local(False)
+            self.local(True)
             if self.pending:
                 self.pending = False
                 self.fetch()
@@ -817,33 +819,33 @@ class Window(QMainWindow):
             if err:
                 self.engine.error = err
                 self.engine.prerror = "PR 暂未更新"
-                self.force = True
                 finish()
                 return
-            self.engine.main = m
-            self.engine.error = ""
-            self.engine.prerror = "正在核对 PR"
-            self.local(True)
-            self.parts = 2
+            # Local polls must see a complete main/PR pair, even when main has advanced.
+            self.connection.setText("正在核对 PR…")
+            parts = {}
 
-            def update():
-                self.parts -= 1
-                if not self.parts:
-                    finish()
+            def receive(key, value, error):
+                if self.quitting:
+                    return
+                parts[key] = value, error
+                if len(parts) < 2:
+                    return
+                prs, prerror = parts["pr"]
+                relations, _ = parts["relations"]
+                self.engine.main = dict(m, relations=relations) if relations else m
+                self.engine.error = ""
+                if not prerror and prs and prs.get("ref") == m.get("sha"):
+                    self.engine.pulls = prs
+                    self.engine.prerror = ""
+                else:
+                    self.engine.prerror = prerror or "PR 结果与主干不匹配"
+                finish()
 
-            def receive_pr(value, error):
-                self.engine.prerror = error or ""
-                if value:
-                    self.engine.pulls = value
-                update()
-
-            def receive_rel(value, error):
-                if value:
-                    self.engine.main = dict(m, relations=value)
-                update()
-
-            async_do(self, lambda: self.engine.get_pr(m), receive_pr)
-            async_do(self, lambda: self.engine.relations(m, roots), receive_rel)
+            async_do(self, lambda: self.engine.get_pr(m), lambda v, e: receive("pr", v, e))
+            async_do(
+                self, lambda: self.engine.relations(m, roots), lambda v, e: receive("relations", v, e)
+            )
 
         async_do(self, lambda: self.engine.get_main(roots), recv)
 
@@ -857,14 +859,17 @@ class Window(QMainWindow):
         self.busy = True
         full = self.force
         self.force = False
-        snapshot = (self.engine.main, self.engine.pulls, self.engine.error, self.engine.prerror)
+        snapshot = remote_snapshot(self.engine)
         roots = list(self.cfg["roots"])
 
         def done(result, error):
             self.busy = False
             if self.quitting:
                 return
-            if error:
+            if snapshot != remote_snapshot(self.engine):
+                # The completed fetch already queued a scan of the new snapshot.
+                self.queued = True
+            elif error:
                 self.warn("本次核查失败，保留上次结果。 " + error)
                 self.connection.setText("核查失败")
             elif roots == self.cfg["roots"]:
@@ -898,7 +903,7 @@ class Window(QMainWindow):
                     )
                 )
             )
-        elif res.prerror and res.prerror != "正在核对 PR":
+        elif res.prerror:
             warn.append("PR 信息未核实 · " + res.prerror)
         if res.main.get("errors"):
             warn.append("部分版本声明未取得，将在下次检查时重试。")
@@ -931,13 +936,16 @@ class Window(QMainWindow):
         self.tray.setIcon(mark(col))
         self.tray.setToolTip(APP + " · " + headline)
         self.minibar.sync(res, col, headline)
-        self.connection.setText(
-            ("●  离线参考" if res.error else "●  已联网  " + when(res.main.get("checked")))
-        )
-        if self.net:
-            self.connection.setText("正在核对 GitHub…" if res.error else "正在核对 PR…")
+        if not self.net:
+            self.connection.setText(
+                "●  离线参考"
+                if res.error
+                else "●  PR 待核实"
+                if res.prerror
+                else "●  已联网  " + when(res.main.get("checked"))
+            )
         self.connection.setStyleSheet(
-            "color:" + (AMBER if res.error else TEAL) + ";font-size:12px;font-weight:600"
+            "color:" + (AMBER if res.error or res.prerror else TEAL) + ";font-size:12px;font-weight:600"
         )
         for src in self.sources:
             src.sync(res)
@@ -1149,6 +1157,10 @@ def verify(app):
                 tree_audit=[
                     dict(
                         task=t.name,
+                        state=t.state,
+                        direct_pr=t.remote.get("pr", {}).get("num"),
+                        included_in=[p["num"] for p in t.related if p["full"]],
+                        partial_in=[p["num"] for p in t.related if not p["full"]],
                         own=t.own,
                         dirty=t.dirty,
                         issues=t.issues,

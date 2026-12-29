@@ -280,6 +280,11 @@ def scan(roots, m, pulls, cache=None, full=True, errors=("", ""), history=None):
     return Result(repos, rows, m, pulls, *errors, shared=shared or any(r.shared for r in rows))
 
 
+def remote_snapshot(source):
+    """The remote inputs of an Engine or a completed local Result."""
+    return source.main, source.pulls, source.error, source.prerror
+
+
 class Engine:
     def __init__(self):
         self.main = load("main.json", {}) or {}
@@ -344,7 +349,7 @@ class Engine:
         return known
 
     def run(self, roots, full, snapshot=None):
-        m, prs, err, pe = snapshot or (self.main, self.pulls, self.error, self.prerror)
+        m, prs, err, pe = snapshot or remote_snapshot(self)
         return scan(roots, m, prs, self.cache, full, (err, pe), self.history)
 
 
